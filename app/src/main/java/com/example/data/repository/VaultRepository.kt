@@ -16,6 +16,7 @@ import com.example.data.model.Album
 import com.example.data.model.Setting
 import com.example.data.model.VaultMedia
 import com.example.util.CryptoUtils
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -23,15 +24,20 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.util.UUID
 import java.util.zip.ZipEntry
@@ -115,6 +121,13 @@ class VaultRepository(
         return if (decFile.exists() && decFile.length() > 0) decFile else encFile
     }
 
+    // Zero-I/O path helper for UI grid items where thumbnail is already generated as plain JPEG
+    fun getFastThumbnailFile(id: String): File = File(thumbDir, id)
+
+    suspend fun resolveMediaFile(id: String): File = withContext(Dispatchers.IO) {
+        getMediaFile(id)
+    }
+
     fun getThumbnailFile(id: String): File {
         val encFile = File(thumbDir, id)
         if (!encFile.exists()) return encFile
@@ -161,11 +174,12 @@ class VaultRepository(
 
     private val isRepairingThumbnails = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    // Auto-repair missing thumbnails in background for restored media without freezing UI
+    // Auto-repair missing thumbnails in background with batched Room updates to prevent repeated gallery recompositions
     suspend fun repairMissingThumbnails(mediaList: List<VaultMedia>) = withContext(Dispatchers.IO) {
         if (!isRepairingThumbnails.compareAndSet(false, true)) {
             return@withContext
         }
+        val repairedBatch = mutableListOf<String>()
         try {
             val missing = mediaList.filter { !it.hasThumbnail }
             if (missing.isEmpty()) return@withContext
@@ -184,12 +198,21 @@ class VaultRepository(
                         false
                     }
                     if (genSuccess) {
-                        vaultDao.updateMediaThumbnail(m.id, true)
+                        repairedBatch.add(m.id)
+                        if (repairedBatch.size >= 15) {
+                            vaultDao.updateMediaThumbnailsBatch(repairedBatch.toList(), true)
+                            repairedBatch.clear()
+                        }
                     }
                 }
-                kotlinx.coroutines.delay(20)
+                kotlinx.coroutines.delay(10)
             }
         } finally {
+            if (repairedBatch.isNotEmpty()) {
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    vaultDao.updateMediaThumbnailsBatch(repairedBatch.toList(), true)
+                }
+            }
             isRepairingThumbnails.set(false)
         }
     }
@@ -462,8 +485,94 @@ class VaultRepository(
         return dir.usableSpace
     }
 
-    // Backup Engine: direct 1-pass streaming to OutputStream with NO_COMPRESSION for media & 128KB buffers
-    // Backup Engine: direct 1-pass streaming with 512KB zero-copy buffers & reusable cipher array
+    private val smallEntryThresholdBytes = 2L * 1024L * 1024L // 2 MB
+    private val streamBufferBytes = 524_288 // 512 KB
+    private val zipStreamIoBufferBytes = 1_048_576 // 1 MB
+
+    private val aesCbcCipherThreadLocal = ThreadLocal.withInitial {
+        javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+    }
+
+    private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+        @Volatile
+        var bytesRead: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b != -1) bytesRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) bytesRead += n
+            return n
+        }
+
+        override fun skip(n: Long): Long {
+            val skipped = super.skip(n)
+            if (skipped > 0) bytesRead += skipped
+            return skipped
+        }
+    }
+
+    private data class ExportSourceTask(
+        val entryName: String,
+        val file: File,
+        val mediaIndex: Int,
+        val totalMediaCount: Int,
+        val displayName: String,
+        val rawSize: Long
+    )
+
+    private class StreamChunk(
+        val data: ByteArray,
+        val length: Int,
+        val rawBytes: Int
+    )
+
+    private sealed class PreparedExportEntry {
+        abstract val task: ExportSourceTask
+
+        class InMemory(
+            override val task: ExportSourceTask,
+            val data: ByteArray,
+            val length: Int
+        ) : PreparedExportEntry()
+
+        class Streamed(
+            override val task: ExportSourceTask,
+            val chunks: Channel<StreamChunk>
+        ) : PreparedExportEntry()
+    }
+
+    private data class ParsedManifest(
+        val albums: List<Album>,
+        val rawMediaJsonArray: JSONArray,
+        val mediaMap: Map<String, JSONObject>,
+        val isEncrypted: Boolean,
+        val backupSecretKey: javax.crypto.spec.SecretKeySpec?
+    )
+
+    private sealed class ManifestParseResult {
+        data class Ok(val manifest: ParsedManifest) : ManifestParseResult()
+        data class Err(val error: BackupImportResult) : ManifestParseResult()
+    }
+
+    private sealed class EntryTarget {
+        object Ignore : EntryTarget()
+        object SkipIdentical : EntryTarget()
+        data class Extract(val targetFile: File, val isMedia: Boolean) : EntryTarget()
+    }
+
+    private class SmallStreamTask(
+        val targetFile: File,
+        val rawBytes: ByteArray,
+        val isEncrypted: Boolean
+    )
+
+    // Backup Engine: 1-pass ZIP streaming with bounded lookahead read/encrypt pipeline & 1MB output buffer
     suspend fun exportBackup(
         outputStream: java.io.OutputStream,
         password: String? = null,
@@ -492,22 +601,8 @@ class VaultRepository(
                 put("created", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date()))
                 put("isEncrypted", isEncrypted)
 
-                if (isEncrypted) {
-                    val saltBytes = ByteArray(16)
-                    java.security.SecureRandom().nextBytes(saltBytes)
-                    backupIv = ByteArray(16)
-                    java.security.SecureRandom().nextBytes(backupIv)
-
-                    backupSecretKey = CryptoUtils.deriveBackupKey(password!!, saltBytes)
-
-                    val verifierText = "KAMUS_VAULT_PROTECTED_2026"
-                    val encryptedVerifier = CryptoUtils.encryptBytes(verifierText.toByteArray(Charsets.UTF_8), backupSecretKey!!, backupIv!!)
-
-                    put("salt", CryptoUtils.bytesToHex(saltBytes))
-                    put("iv", CryptoUtils.bytesToHex(backupIv!!))
-                    put("verifier", CryptoUtils.bytesToHex(encryptedVerifier))
-
-                    val rawPayloadJson = JSONObject().apply {
+                val buildPayload = {
+                    JSONObject().apply {
                         val albArray = JSONArray()
                         albums.forEach { a ->
                             albArray.put(JSONObject().apply {
@@ -535,134 +630,207 @@ class VaultRepository(
                         }
                         put("media", medArray)
                     }
+                }
 
-                    val encryptedPayloadBytes = CryptoUtils.encryptBytes(rawPayloadJson.toString().toByteArray(Charsets.UTF_8), backupSecretKey!!, backupIv!!)
+                if (isEncrypted) {
+                    val saltBytes = ByteArray(16)
+                    java.security.SecureRandom().nextBytes(saltBytes)
+                    backupIv = ByteArray(16)
+                    java.security.SecureRandom().nextBytes(backupIv)
+
+                    backupSecretKey = CryptoUtils.deriveBackupKey(password!!, saltBytes)
+
+                    val verifierText = "KAMUS_VAULT_PROTECTED_2026"
+                    val encryptedVerifier = CryptoUtils.encryptBytes(verifierText.toByteArray(Charsets.UTF_8), backupSecretKey!!, backupIv!!)
+                    val encryptedPayloadBytes = CryptoUtils.encryptBytes(buildPayload().toString().toByteArray(Charsets.UTF_8), backupSecretKey!!, backupIv!!)
+
+                    put("salt", CryptoUtils.bytesToHex(saltBytes))
+                    put("iv", CryptoUtils.bytesToHex(backupIv!!))
+                    put("verifier", CryptoUtils.bytesToHex(encryptedVerifier))
                     put("encryptedPayload", CryptoUtils.bytesToHex(encryptedPayloadBytes))
                 } else {
-                    val albArray = JSONArray()
-                    albums.forEach { a ->
-                        albArray.put(JSONObject().apply {
-                            put("id", a.id)
-                            put("name", a.name)
-                            put("createdAt", a.createdAt)
-                        })
-                    }
-                    put("albums", albArray)
-
-                    val medArray = JSONArray()
-                    media.forEach { m ->
-                        medArray.put(JSONObject().apply {
-                            put("id", m.id)
-                            put("name", m.name)
-                            put("type", m.type)
-                            put("mime", m.mime)
-                            put("timestamp", m.timestamp)
-                            put("date", m.date)
-                            put("isFavorite", m.isFavorite)
-                            put("size", m.size)
-                            put("albumId", m.albumId ?: JSONObject.NULL)
-                            put("hasThumbnail", m.hasThumbnail)
-                        })
-                    }
-                    put("media", medArray)
+                    val payload = buildPayload()
+                    put("albums", payload.getJSONArray("albums"))
+                    put("media", payload.getJSONArray("media"))
                 }
             }
 
-            ZipOutputStream(BufferedOutputStream(outputStream, 524288)).use { zos ->
+            val exportTasks = mutableListOf<ExportSourceTask>()
+            media.forEachIndexed { index, m ->
+                val file = File(mediaDir, m.id)
+                if (file.exists()) {
+                    exportTasks.add(
+                        ExportSourceTask(
+                            entryName = "media/${m.id}",
+                            file = file,
+                            mediaIndex = index,
+                            totalMediaCount = media.size,
+                            displayName = m.name,
+                            rawSize = file.length()
+                        )
+                    )
+                }
+                val thumbFile = File(thumbDir, m.id)
+                if (thumbFile.exists()) {
+                    exportTasks.add(
+                        ExportSourceTask(
+                            entryName = "thumbnails/${m.id}",
+                            file = thumbFile,
+                            mediaIndex = index,
+                            totalMediaCount = media.size,
+                            displayName = m.name,
+                            rawSize = 0L // Progress tracks media bytes
+                        )
+                    )
+                }
+            }
+
+            ZipOutputStream(BufferedOutputStream(outputStream, zipStreamIoBufferBytes)).use { zos ->
                 zos.setLevel(java.util.zip.Deflater.BEST_COMPRESSION)
                 zos.putNextEntry(ZipEntry("manifest.json"))
-                zos.write(json.toString().toByteArray())
+                zos.write(json.toString().toByteArray(Charsets.UTF_8))
                 zos.closeEntry()
 
                 zos.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
 
-                var writtenBytes = 0L
-                var lastProgressTime = 0L
-                val totalBytesTarget = totalMediaBytes.coerceAtLeast(1L)
-                val buffer = ByteArray(524288) // 512 KB zero-copy buffer
-                val cipherBuffer = ByteArray(524288 + 256) // Reusable buffer avoiding GC allocations
+                if (exportTasks.isNotEmpty()) {
+                    val totalBytesTarget = totalMediaBytes.coerceAtLeast(1L)
+                    val semaphore = Semaphore(4)
+                    val orderedQueue = Channel<Deferred<PreparedExportEntry>>(capacity = 6)
 
-                media.forEachIndexed { index, m ->
-                    coroutineContext.ensureActive()
-
-                    val file = File(mediaDir, m.id)
-                    if (file.exists()) {
-                        zos.putNextEntry(ZipEntry("media/${m.id}"))
-                        if (isEncrypted && backupSecretKey != null && backupIv != null) {
-                            zos.write(backupIv!!)
-                            val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-                            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, backupSecretKey!!, javax.crypto.spec.IvParameterSpec(backupIv!!))
-                            FileInputStream(file).use { input ->
-                                var read: Int
-                                while (input.read(buffer).also { read = it } != -1) {
-                                    val encLen = cipher.update(buffer, 0, read, cipherBuffer, 0)
-                                    if (encLen > 0) {
-                                        zos.write(cipherBuffer, 0, encLen)
+                    coroutineScope {
+                        val exportScope = this
+                        launch(Dispatchers.IO) {
+                            try {
+                                for (task in exportTasks) {
+                                    ensureActive()
+                                    semaphore.acquire()
+                                    val deferred = exportScope.async(Dispatchers.IO) {
+                                        if (task.file.length() <= smallEntryThresholdBytes) {
+                                            try {
+                                                val plainBytes = task.file.readBytes()
+                                                if (isEncrypted && backupSecretKey != null && backupIv != null) {
+                                                    val cipher = aesCbcCipherThreadLocal.get()!!
+                                                    cipher.init(
+                                                        javax.crypto.Cipher.ENCRYPT_MODE,
+                                                        backupSecretKey!!,
+                                                        javax.crypto.spec.IvParameterSpec(backupIv!!)
+                                                    )
+                                                    val cipherText = cipher.doFinal(plainBytes)
+                                                    val combined = ByteArray(backupIv!!.size + cipherText.size)
+                                                    System.arraycopy(backupIv!!, 0, combined, 0, backupIv!!.size)
+                                                    System.arraycopy(cipherText, 0, combined, backupIv!!.size, cipherText.size)
+                                                    PreparedExportEntry.InMemory(task, combined, combined.size)
+                                                } else {
+                                                    PreparedExportEntry.InMemory(task, plainBytes, plainBytes.size)
+                                                }
+                                            } finally {
+                                                semaphore.release()
+                                            }
+                                        } else {
+                                            val chunkChannel = Channel<StreamChunk>(capacity = 6)
+                                            exportScope.launch(Dispatchers.IO) {
+                                                try {
+                                                    val readBuf = ByteArray(streamBufferBytes)
+                                                    if (isEncrypted && backupSecretKey != null && backupIv != null) {
+                                                        chunkChannel.send(StreamChunk(backupIv!!.copyOf(), backupIv!!.size, 0))
+                                                        val cipher = aesCbcCipherThreadLocal.get()!!
+                                                        cipher.init(
+                                                            javax.crypto.Cipher.ENCRYPT_MODE,
+                                                            backupSecretKey!!,
+                                                            javax.crypto.spec.IvParameterSpec(backupIv!!)
+                                                        )
+                                                        val encBuf = ByteArray(streamBufferBytes + 256)
+                                                        FileInputStream(task.file).use { input ->
+                                                            var read: Int
+                                                            while (input.read(readBuf).also { read = it } != -1) {
+                                                                ensureActive()
+                                                                val encLen = cipher.update(readBuf, 0, read, encBuf, 0)
+                                                                if (encLen > 0) {
+                                                                    chunkChannel.send(StreamChunk(encBuf.copyOf(encLen), encLen, read))
+                                                                } else if (read > 0) {
+                                                                    chunkChannel.send(StreamChunk(ByteArray(0), 0, read))
+                                                                }
+                                                            }
+                                                            val finalLen = cipher.doFinal(encBuf, 0)
+                                                            if (finalLen > 0) {
+                                                                chunkChannel.send(StreamChunk(encBuf.copyOf(finalLen), finalLen, 0))
+                                                            }
+                                                        }
+                                                    } else {
+                                                        FileInputStream(task.file).use { input ->
+                                                            var read: Int
+                                                            while (input.read(readBuf).also { read = it } != -1) {
+                                                                ensureActive()
+                                                                chunkChannel.send(StreamChunk(readBuf.copyOf(read), read, read))
+                                                            }
+                                                        }
+                                                    }
+                                                } catch (e: Throwable) {
+                                                    chunkChannel.close(e)
+                                                    throw e
+                                                } finally {
+                                                    chunkChannel.close()
+                                                    semaphore.release()
+                                                }
+                                            }
+                                            PreparedExportEntry.Streamed(task, chunkChannel)
+                                        }
                                     }
-                                    writtenBytes += read
+                                    orderedQueue.send(deferred)
+                                }
+                            } finally {
+                                orderedQueue.close()
+                            }
+                        }
+
+                        var writtenBytes = 0L
+                        var lastProgressTime = 0L
+                        val actionLabel = if (isEncrypted) "Mengemas & Mengenkripsi" else "Mengemas"
+
+                        for (deferred in orderedQueue) {
+                            ensureActive()
+                            val prepared = deferred.await()
+                            val task = prepared.task
+                            zos.putNextEntry(ZipEntry(task.entryName))
+                            when (prepared) {
+                                is PreparedExportEntry.InMemory -> {
+                                    if (prepared.length > 0) {
+                                        zos.write(prepared.data, 0, prepared.length)
+                                    }
+                                    writtenBytes += task.rawSize
                                     val now = System.currentTimeMillis()
-                                    if (now - lastProgressTime > 200) {
+                                    if (task.rawSize > 0L && now - lastProgressTime > 200) {
                                         lastProgressTime = now
                                         val progress = 0.08f + (writtenBytes.toFloat() / totalBytesTarget * 0.88f).coerceIn(0f, 0.88f)
                                         val mbText = String.format(java.util.Locale.US, "%.1f", writtenBytes / (1024f * 1024f))
-                                        onProgress(progress, "Mengemas & Mengenkripsi ${index + 1}/${media.size} ($mbText MB): ${m.name}")
+                                        onProgress(progress, "$actionLabel ${task.mediaIndex + 1}/${task.totalMediaCount} ($mbText MB): ${task.displayName}")
                                     }
                                 }
-                                val finalLen = cipher.doFinal(cipherBuffer, 0)
-                                if (finalLen > 0) {
-                                    zos.write(cipherBuffer, 0, finalLen)
-                                }
-                            }
-                        } else {
-                            FileInputStream(file).use { input ->
-                                var read: Int
-                                while (input.read(buffer).also { read = it } != -1) {
-                                    zos.write(buffer, 0, read)
-                                    writtenBytes += read
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastProgressTime > 200) {
-                                        lastProgressTime = now
-                                        val progress = 0.08f + (writtenBytes.toFloat() / totalBytesTarget * 0.88f).coerceIn(0f, 0.88f)
-                                        val mbText = String.format(java.util.Locale.US, "%.1f", writtenBytes / (1024f * 1024f))
-                                        onProgress(progress, "Mengemas ${index + 1}/${media.size} ($mbText MB): ${m.name}")
+                                is PreparedExportEntry.Streamed -> {
+                                    for (chunk in prepared.chunks) {
+                                        ensureActive()
+                                        if (chunk.length > 0) {
+                                            zos.write(chunk.data, 0, chunk.length)
+                                        }
+                                        if (task.rawSize > 0L && chunk.rawBytes > 0) {
+                                            writtenBytes += chunk.rawBytes
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastProgressTime > 200) {
+                                                lastProgressTime = now
+                                                val progress = 0.08f + (writtenBytes.toFloat() / totalBytesTarget * 0.88f).coerceIn(0f, 0.88f)
+                                                val mbText = String.format(java.util.Locale.US, "%.1f", writtenBytes / (1024f * 1024f))
+                                                onProgress(progress, "$actionLabel ${task.mediaIndex + 1}/${task.totalMediaCount} ($mbText MB): ${task.displayName}")
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            zos.closeEntry()
                         }
-                        zos.closeEntry()
-                    }
-
-                    val thumbFile = File(thumbDir, m.id)
-                    if (thumbFile.exists()) {
-                        zos.putNextEntry(ZipEntry("thumbnails/${m.id}"))
-                        if (isEncrypted && backupSecretKey != null && backupIv != null) {
-                            zos.write(backupIv!!)
-                            val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-                            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, backupSecretKey!!, javax.crypto.spec.IvParameterSpec(backupIv!!))
-                            FileInputStream(thumbFile).use { input ->
-                                var read: Int
-                                while (input.read(buffer).also { read = it } != -1) {
-                                    val encLen = cipher.update(buffer, 0, read, cipherBuffer, 0)
-                                    if (encLen > 0) {
-                                        zos.write(cipherBuffer, 0, encLen)
-                                    }
-                                }
-                                val finalLen = cipher.doFinal(cipherBuffer, 0)
-                                if (finalLen > 0) {
-                                    zos.write(cipherBuffer, 0, finalLen)
-                                }
-                            }
-                        } else {
-                            FileInputStream(thumbFile).use { input ->
-                                var read: Int
-                                while (input.read(buffer).also { read = it } != -1) {
-                                    zos.write(buffer, 0, read)
-                                }
-                            }
-                        }
-                        zos.closeEntry()
                     }
                 }
+
                 zos.flush()
                 onProgress(0.98f, "Menyelesaikan arsip cadangan...")
             }
@@ -686,12 +854,316 @@ class VaultRepository(
                 return@withContext exportBackup(fos, password, onProgress)
             }
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             return@withContext false
         }
     }
 
-    // Direct High-Throughput Stream Restore Engine (No duplicate temp file copy, zero GC churn, instant password check)
-    // Ultra-Fast Parallel Multi-Core Restore Engine with Smart Deduplication
+    private fun parseAlbumsFromArray(albArray: JSONArray): List<Album> {
+        return (0 until albArray.length()).map { i ->
+            val albJson = albArray.getJSONObject(i)
+            Album(
+                id = albJson.optString("id", UUID.randomUUID().toString()),
+                name = albJson.optString("name", "Album"),
+                createdAt = albJson.optLong("createdAt", System.currentTimeMillis())
+            )
+        }
+    }
+
+    private fun parseManifestJson(manifestText: String, password: String?): ManifestParseResult {
+        val manifestJson = JSONObject(manifestText)
+        val isEncrypted = manifestJson.optBoolean("isEncrypted", false)
+
+        var backupSecretKey: javax.crypto.spec.SecretKeySpec? = null
+        val albumsToRestore: List<Album>
+        val rawMediaJsonArray: JSONArray
+
+        if (isEncrypted) {
+            if (password.isNullOrBlank()) {
+                return ManifestParseResult.Err(BackupImportResult.PasswordRequired)
+            }
+
+            val saltHex = manifestJson.optString("salt")
+            val ivHex = manifestJson.optString("iv")
+            val verifierHex = manifestJson.optString("verifier")
+            val encryptedPayloadHex = manifestJson.optString("encryptedPayload")
+
+            if (saltHex.isBlank() || ivHex.isBlank() || verifierHex.isBlank()) {
+                return ManifestParseResult.Err(BackupImportResult.Error("Data terenkripsi tidak lengkap"))
+            }
+
+            val saltBytes = CryptoUtils.hexToBytes(saltHex)
+            val ivBytes = CryptoUtils.hexToBytes(ivHex)
+            backupSecretKey = CryptoUtils.deriveBackupKey(password, saltBytes)
+
+            val verifierDecrypted = try {
+                val verifierBytes = CryptoUtils.decryptBytes(CryptoUtils.hexToBytes(verifierHex), backupSecretKey, ivBytes)
+                String(verifierBytes, Charsets.UTF_8)
+            } catch (e: Exception) {
+                ""
+            }
+
+            if (verifierDecrypted != "KAMUS_VAULT_PROTECTED_2026") {
+                return ManifestParseResult.Err(BackupImportResult.InvalidPassword)
+            }
+
+            val payloadText = try {
+                val payloadBytes = CryptoUtils.decryptBytes(CryptoUtils.hexToBytes(encryptedPayloadHex), backupSecretKey, ivBytes)
+                String(payloadBytes, Charsets.UTF_8)
+            } catch (e: Exception) {
+                return ManifestParseResult.Err(BackupImportResult.InvalidPassword)
+            }
+
+            val payloadJson = JSONObject(payloadText)
+            albumsToRestore = parseAlbumsFromArray(payloadJson.optJSONArray("albums") ?: JSONArray())
+            rawMediaJsonArray = payloadJson.optJSONArray("media") ?: JSONArray()
+        } else {
+            albumsToRestore = parseAlbumsFromArray(manifestJson.optJSONArray("albums") ?: JSONArray())
+            rawMediaJsonArray = manifestJson.optJSONArray("media") ?: JSONArray()
+        }
+
+        val mediaMap = mutableMapOf<String, JSONObject>()
+        for (i in 0 until rawMediaJsonArray.length()) {
+            val item = rawMediaJsonArray.getJSONObject(i)
+            val id = item.optString("id")
+            if (id.isNotBlank()) {
+                mediaMap[id] = item
+            }
+        }
+
+        return ManifestParseResult.Ok(
+            ParsedManifest(
+                albums = albumsToRestore,
+                rawMediaJsonArray = rawMediaJsonArray,
+                mediaMap = mediaMap,
+                isEncrypted = isEncrypted,
+                backupSecretKey = backupSecretKey
+            )
+        )
+    }
+
+    private fun resolveTargetEntry(entryName: String, mediaMap: Map<String, JSONObject>): EntryTarget {
+        val (targetFile, isMedia) = when {
+            entryName.startsWith("media/") -> File(mediaDir, entryName.removePrefix("media/")) to true
+            entryName.startsWith("thumbnails/") -> File(thumbDir, entryName.removePrefix("thumbnails/")) to false
+            else -> return EntryTarget.Ignore
+        }
+
+        val id = targetFile.name
+        val meta = mediaMap[id]
+        val expectedSize = meta?.optLong("size", -1L) ?: -1L
+
+        // Smart Deduplication: If file is already present with correct size, skip writing!
+        val isAlreadyIdentical = if (isMedia && expectedSize > 0L) {
+            targetFile.exists() && targetFile.length() == expectedSize
+        } else {
+            targetFile.exists() && targetFile.length() > 0L
+        }
+
+        return if (isAlreadyIdentical) {
+            EntryTarget.SkipIdentical
+        } else {
+            EntryTarget.Extract(targetFile, isMedia)
+        }
+    }
+
+    private fun buildRestoredMediaList(rawMediaJsonArray: JSONArray): List<VaultMedia> {
+        return (0 until rawMediaJsonArray.length()).map { i ->
+            val medJson = rawMediaJsonArray.getJSONObject(i)
+            val id = medJson.optString("id", UUID.randomUUID().toString())
+            val targetFile = File(mediaDir, id)
+            val thumbFile = File(thumbDir, id)
+            val name = medJson.optString("name", "Media_$id")
+            val type = medJson.optString("type", if (name.endsWith(".mp4") || name.endsWith(".mkv") || name.endsWith(".mov")) "video" else "photo")
+            val mime = medJson.optString("mime", if (type == "video") "video/mp4" else "image/jpeg")
+            val timestamp = medJson.optLong("timestamp", System.currentTimeMillis())
+            val date = medJson.optString("date", "01 Jan 2026")
+            val isFavorite = medJson.optBoolean("isFavorite", false)
+            val jsonSize = medJson.optLong("size", 0L)
+            val realSize = if (jsonSize > 0L) jsonSize else if (targetFile.exists()) targetFile.length() else 0L
+            val albumId = if (medJson.isNull("albumId")) null else medJson.optString("albumId")
+            val hasThumb = thumbFile.exists() && thumbFile.length() > 0
+
+            VaultMedia(
+                id = id,
+                name = name,
+                type = type,
+                mime = mime,
+                timestamp = timestamp,
+                date = date,
+                isFavorite = isFavorite,
+                size = realSize,
+                albumId = albumId,
+                hasThumbnail = hasThumb
+            )
+        }
+    }
+
+    private fun extractStreamToFile(
+        entryStream: InputStream,
+        targetFile: File,
+        isEncrypted: Boolean,
+        backupSecretKey: javax.crypto.spec.SecretKeySpec?,
+        buf: ByteArray,
+        cipherBuf: ByteArray?,
+        onBytesRead: (Int) -> Unit
+    ) {
+        val tempTarget = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        try {
+            targetFile.parentFile?.mkdirs()
+            if (isEncrypted && backupSecretKey != null && cipherBuf != null) {
+                val fileIv = ByteArray(16)
+                val ivRead = entryStream.readFully(fileIv, 16)
+                if (ivRead == 16) {
+                    val cipher = aesCbcCipherThreadLocal.get()!!
+                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, backupSecretKey, javax.crypto.spec.IvParameterSpec(fileIv))
+                    FileOutputStream(tempTarget).buffered(262144).use { fos ->
+                        var r: Int
+                        while (entryStream.read(buf).also { r = it } != -1) {
+                            val decLen = cipher.update(buf, 0, r, cipherBuf, 0)
+                            if (decLen > 0) fos.write(cipherBuf, 0, decLen)
+                            onBytesRead(r)
+                        }
+                        val finalLen = cipher.doFinal(cipherBuf, 0)
+                        if (finalLen > 0) fos.write(cipherBuf, 0, finalLen)
+                        fos.flush()
+                    }
+                } else {
+                    FileOutputStream(tempTarget).buffered(262144).use { fos ->
+                        if (ivRead > 0) fos.write(fileIv, 0, ivRead)
+                        var r: Int
+                        while (entryStream.read(buf).also { r = it } != -1) {
+                            fos.write(buf, 0, r)
+                            onBytesRead(r)
+                        }
+                        fos.flush()
+                    }
+                }
+            } else {
+                FileOutputStream(tempTarget).buffered(262144).use { fos ->
+                    var r: Int
+                    while (entryStream.read(buf).also { r = it } != -1) {
+                        fos.write(buf, 0, r)
+                        onBytesRead(r)
+                    }
+                    fos.flush()
+                }
+            }
+            if (tempTarget.exists()) {
+                if (targetFile.exists()) targetFile.delete()
+                tempTarget.renameTo(targetFile)
+            }
+        } catch (ex: Exception) {
+            tempTarget.delete()
+            Log.e("VaultRepository", "Gagal ekstrak ${targetFile.name}: ${ex.message}")
+        }
+    }
+
+    private fun extractBytesToFile(
+        rawBytes: ByteArray,
+        targetFile: File,
+        isEncrypted: Boolean,
+        backupSecretKey: javax.crypto.spec.SecretKeySpec?
+    ) {
+        val tempTarget = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        try {
+            targetFile.parentFile?.mkdirs()
+            FileOutputStream(tempTarget).buffered(65536).use { fos ->
+                if (isEncrypted && backupSecretKey != null && rawBytes.size >= 16) {
+                    val fileIv = rawBytes.copyOfRange(0, 16)
+                    val cipher = aesCbcCipherThreadLocal.get()!!
+                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, backupSecretKey, javax.crypto.spec.IvParameterSpec(fileIv))
+                    val decrypted = cipher.doFinal(rawBytes, 16, rawBytes.size - 16)
+                    if (decrypted.isNotEmpty()) {
+                        fos.write(decrypted)
+                    }
+                } else {
+                    if (rawBytes.isNotEmpty()) {
+                        fos.write(rawBytes)
+                    }
+                }
+                fos.flush()
+            }
+            if (tempTarget.exists()) {
+                if (targetFile.exists()) targetFile.delete()
+                tempTarget.renameTo(targetFile)
+            }
+        } catch (ex: Exception) {
+            tempTarget.delete()
+            Log.e("VaultRepository", "Gagal ekstrak ${targetFile.name}: ${ex.message}")
+        }
+    }
+
+    private suspend fun extractChunkChannelToFile(
+        chunks: Channel<StreamChunk>,
+        targetFile: File,
+        isEncrypted: Boolean,
+        backupSecretKey: javax.crypto.spec.SecretKeySpec?
+    ) {
+        val tempTarget = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        try {
+            targetFile.parentFile?.mkdirs()
+            val firstChunk = chunks.receiveCatching().getOrNull()
+            if (firstChunk == null) {
+                FileOutputStream(tempTarget).close()
+            } else if (isEncrypted && backupSecretKey != null && firstChunk.length >= 16) {
+                val fileIv = firstChunk.data.copyOfRange(0, 16)
+                val cipher = aesCbcCipherThreadLocal.get()!!
+                cipher.init(javax.crypto.Cipher.DECRYPT_MODE, backupSecretKey, javax.crypto.spec.IvParameterSpec(fileIv))
+                val cipherBuf = ByteArray(streamBufferBytes + 256)
+                FileOutputStream(tempTarget).buffered(streamBufferBytes).use { fos ->
+                    val firstBodyLen = firstChunk.length - 16
+                    if (firstBodyLen > 0) {
+                        val decFirst = cipher.update(firstChunk.data, 16, firstBodyLen)
+                        if (decFirst != null && decFirst.isNotEmpty()) {
+                            fos.write(decFirst)
+                        }
+                    }
+                    for (chunk in chunks) {
+                        if (chunk.length > 0) {
+                            val decLen = cipher.update(chunk.data, 0, chunk.length, cipherBuf, 0)
+                            if (decLen > 0) fos.write(cipherBuf, 0, decLen)
+                        }
+                    }
+                    val finalLen = cipher.doFinal(cipherBuf, 0)
+                    if (finalLen > 0) fos.write(cipherBuf, 0, finalLen)
+                    fos.flush()
+                }
+            } else {
+                FileOutputStream(tempTarget).buffered(streamBufferBytes).use { fos ->
+                    if (firstChunk.length > 0) {
+                        fos.write(firstChunk.data, 0, firstChunk.length)
+                    }
+                    for (chunk in chunks) {
+                        if (chunk.length > 0) {
+                            fos.write(chunk.data, 0, chunk.length)
+                        }
+                    }
+                    fos.flush()
+                }
+            }
+            if (tempTarget.exists()) {
+                if (targetFile.exists()) targetFile.delete()
+                tempTarget.renameTo(targetFile)
+            }
+        } catch (ex: Exception) {
+            tempTarget.delete()
+            if (ex is kotlinx.coroutines.CancellationException) throw ex
+            Log.e("VaultRepository", "Gagal ekstrak chunk ${targetFile.name}: ${ex.message}")
+        }
+    }
+
+    private fun readZipEntryBytes(zis: ZipInputStream): ByteArray {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var r: Int
+        while (zis.read(buf).also { r = it } != -1) {
+            baos.write(buf, 0, r)
+        }
+        return baos.toByteArray()
+    }
+
+    // Ultra-Fast Parallel Multi-Core Restore Engine for local File (ZipFile) with Smart Deduplication
     suspend fun importBackup(
         backupFile: File,
         password: String? = null,
@@ -715,84 +1187,11 @@ class VaultRepository(
                 ?: return@withContext BackupImportResult.Error("Format cadangan tidak valid (manifest.json tidak ditemukan)")
 
             val manifestText = zipFile.getInputStream(manifestEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val manifestJson = JSONObject(manifestText)
-            val isEncrypted = manifestJson.optBoolean("isEncrypted", false)
-
-            var backupSecretKey: javax.crypto.spec.SecretKeySpec? = null
-            var albumsToRestore = emptyList<Album>()
-            var rawMediaJsonArray = JSONArray()
-
-            if (isEncrypted) {
-                if (password.isNullOrBlank()) {
-                    return@withContext BackupImportResult.PasswordRequired
-                }
-
-                val saltHex = manifestJson.optString("salt")
-                val ivHex = manifestJson.optString("iv")
-                val verifierHex = manifestJson.optString("verifier")
-                val encryptedPayloadHex = manifestJson.optString("encryptedPayload")
-
-                if (saltHex.isBlank() || ivHex.isBlank() || verifierHex.isBlank()) {
-                    return@withContext BackupImportResult.Error("Data terenkripsi tidak lengkap")
-                }
-
-                val saltBytes = CryptoUtils.hexToBytes(saltHex)
-                val ivBytes = CryptoUtils.hexToBytes(ivHex)
-                backupSecretKey = CryptoUtils.deriveBackupKey(password, saltBytes)
-
-                val verifierDecrypted = try {
-                    val verifierBytes = CryptoUtils.decryptBytes(CryptoUtils.hexToBytes(verifierHex), backupSecretKey, ivBytes)
-                    String(verifierBytes, Charsets.UTF_8)
-                } catch (e: Exception) {
-                    ""
-                }
-
-                if (verifierDecrypted != "KAMUS_VAULT_PROTECTED_2026") {
-                    return@withContext BackupImportResult.InvalidPassword
-                }
-
-                val payloadText = try {
-                    val payloadBytes = CryptoUtils.decryptBytes(CryptoUtils.hexToBytes(encryptedPayloadHex), backupSecretKey, ivBytes)
-                    String(payloadBytes, Charsets.UTF_8)
-                } catch (e: Exception) {
-                    return@withContext BackupImportResult.InvalidPassword
-                }
-
-                val payloadJson = JSONObject(payloadText)
-                val albArray = payloadJson.optJSONArray("albums") ?: JSONArray()
-                albumsToRestore = (0 until albArray.length()).map { i ->
-                    val albJson = albArray.getJSONObject(i)
-                    Album(
-                        id = albJson.optString("id", UUID.randomUUID().toString()),
-                        name = albJson.optString("name", "Album"),
-                        createdAt = albJson.optLong("createdAt", System.currentTimeMillis())
-                    )
-                }
-                rawMediaJsonArray = payloadJson.optJSONArray("media") ?: JSONArray()
-            } else {
-                val albArray = manifestJson.optJSONArray("albums") ?: JSONArray()
-                albumsToRestore = (0 until albArray.length()).map { i ->
-                    val albJson = albArray.getJSONObject(i)
-                    Album(
-                        id = albJson.optString("id", UUID.randomUUID().toString()),
-                        name = albJson.optString("name", "Album"),
-                        createdAt = albJson.optLong("createdAt", System.currentTimeMillis())
-                    )
-                }
-                rawMediaJsonArray = manifestJson.optJSONArray("media") ?: JSONArray()
+            val parsedManifest = when (val res = parseManifestJson(manifestText, password)) {
+                is ManifestParseResult.Err -> return@withContext res.error
+                is ManifestParseResult.Ok -> res.manifest
             }
 
-            // Create media metadata lookup map for smart deduplication
-            val mediaMap = mutableMapOf<String, JSONObject>()
-            for (i in 0 until rawMediaJsonArray.length()) {
-                val item = rawMediaJsonArray.getJSONObject(i)
-                val id = item.optString("id")
-                if (id.isNotBlank()) {
-                    mediaMap[id] = item
-                }
-            }
-
-            // Gather all entries to extract with Smart Deduplication
             data class RestoreTask(
                 val entryName: String,
                 val targetFile: File,
@@ -808,29 +1207,10 @@ class VaultRepository(
                 val entryName = entry.name
                 if (entry.isDirectory || entryName == "manifest.json") continue
 
-                val (targetFile, isMedia) = when {
-                    entryName.startsWith("media/") -> File(mediaDir, entryName.removePrefix("media/")) to true
-                    entryName.startsWith("thumbnails/") -> File(thumbDir, entryName.removePrefix("thumbnails/")) to false
-                    else -> null to false
-                }
-
-                if (targetFile != null) {
-                    val id = targetFile.name
-                    val meta = mediaMap[id]
-                    val expectedSize = meta?.optLong("size", -1L) ?: -1L
-
-                    // Smart Deduplication: If file is already present with correct size, skip writing!
-                    val isAlreadyIdentical = if (isMedia && expectedSize > 0L) {
-                        targetFile.exists() && targetFile.length() == expectedSize
-                    } else {
-                        targetFile.exists() && targetFile.length() > 0L
-                    }
-
-                    if (isAlreadyIdentical) {
-                        skippedCount++
-                    } else {
-                        tasksToExtract.add(RestoreTask(entryName, targetFile, isEncrypted))
-                    }
+                when (val resolved = resolveTargetEntry(entryName, parsedManifest.mediaMap)) {
+                    EntryTarget.Ignore -> Unit
+                    EntryTarget.SkipIdentical -> skippedCount++
+                    is EntryTarget.Extract -> tasksToExtract.add(RestoreTask(entryName, resolved.targetFile, parsedManifest.isEncrypted))
                 }
             }
 
@@ -847,61 +1227,21 @@ class VaultRepository(
                     val workers = List(workerCount) {
                         launch(Dispatchers.IO) {
                             val buf = ByteArray(262144) // 256 KB buffer per worker
-                            val cipherBuf = if (isEncrypted) ByteArray(262144 + 256) else null
+                            val cipherBuf = if (parsedManifest.isEncrypted) ByteArray(262144 + 256) else null
 
                             for (task in channel) {
                                 ensureActive()
                                 val entry = zipFile.getEntry(task.entryName) ?: continue
-                                val tempTarget = File(task.targetFile.parentFile, "${task.targetFile.name}.tmp")
-
-                                try {
-                                    task.targetFile.parentFile?.mkdirs()
-                                    zipFile.getInputStream(entry).use { entryStream ->
-                                        if (task.isEncrypted && backupSecretKey != null) {
-                                            val fileIv = ByteArray(16)
-                                            val ivRead = entryStream.readFully(fileIv, 16)
-                                            if (ivRead == 16) {
-                                                val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-                                                cipher.init(javax.crypto.Cipher.DECRYPT_MODE, backupSecretKey, javax.crypto.spec.IvParameterSpec(fileIv))
-                                                FileOutputStream(tempTarget).buffered(262144).use { fos ->
-                                                    var r: Int
-                                                    while (entryStream.read(buf).also { r = it } != -1) {
-                                                        val decLen = cipher.update(buf, 0, r, cipherBuf, 0)
-                                                        if (decLen > 0) fos.write(cipherBuf, 0, decLen)
-                                                        totalExtractedBytes.addAndGet(r.toLong())
-                                                    }
-                                                    val finalLen = cipher.doFinal(cipherBuf, 0)
-                                                    if (finalLen > 0) fos.write(cipherBuf, 0, finalLen)
-                                                    fos.flush()
-                                                }
-                                            } else {
-                                                FileOutputStream(tempTarget).buffered(262144).use { fos ->
-                                                    if (ivRead > 0) fos.write(fileIv, 0, ivRead)
-                                                    var r: Int
-                                                    while (entryStream.read(buf).also { r = it } != -1) {
-                                                        fos.write(buf, 0, r)
-                                                        totalExtractedBytes.addAndGet(r.toLong())
-                                                    }
-                                                    fos.flush()
-                                                }
-                                            }
-                                        } else {
-                                            FileOutputStream(tempTarget).buffered(262144).use { fos ->
-                                                var r: Int
-                                                while (entryStream.read(buf).also { r = it } != -1) {
-                                                    fos.write(buf, 0, r)
-                                                    totalExtractedBytes.addAndGet(r.toLong())
-                                                }
-                                                fos.flush()
-                                            }
-                                        }
-                                    }
-                                    if (tempTarget.exists()) {
-                                        tempTarget.renameTo(task.targetFile)
-                                    }
-                                } catch (ex: Exception) {
-                                    tempTarget.delete()
-                                    Log.e("VaultRepository", "Gagal ekstrak ${task.entryName}: ${ex.message}")
+                                zipFile.getInputStream(entry).use { entryStream ->
+                                    extractStreamToFile(
+                                        entryStream = entryStream,
+                                        targetFile = task.targetFile,
+                                        isEncrypted = task.isEncrypted,
+                                        backupSecretKey = parsedManifest.backupSecretKey,
+                                        buf = buf,
+                                        cipherBuf = cipherBuf,
+                                        onBytesRead = { r -> totalExtractedBytes.addAndGet(r.toLong()) }
+                                    )
                                 }
 
                                 val done = completedTasks.incrementAndGet()
@@ -930,36 +1270,7 @@ class VaultRepository(
                 onProgress(0.90f, "Semua berkas identik sudah ada di galeri (dilewati instan)...")
             }
 
-            // Construct restoredMediaList
-            val restoredMediaList = (0 until rawMediaJsonArray.length()).map { i ->
-                val medJson = rawMediaJsonArray.getJSONObject(i)
-                val id = medJson.optString("id", UUID.randomUUID().toString())
-                val targetFile = File(mediaDir, id)
-                val thumbFile = File(thumbDir, id)
-                val name = medJson.optString("name", "Media_$id")
-                val type = medJson.optString("type", if (name.endsWith(".mp4") || name.endsWith(".mkv") || name.endsWith(".mov")) "video" else "photo")
-                val mime = medJson.optString("mime", if (type == "video") "video/mp4" else "image/jpeg")
-                val timestamp = medJson.optLong("timestamp", System.currentTimeMillis())
-                val date = medJson.optString("date", "01 Jan 2026")
-                val isFavorite = medJson.optBoolean("isFavorite", false)
-                val jsonSize = medJson.optLong("size", 0L)
-                val realSize = if (jsonSize > 0L) jsonSize else if (targetFile.exists()) targetFile.length() else 0L
-                val albumId = if (medJson.isNull("albumId")) null else medJson.optString("albumId")
-                val hasThumb = thumbFile.exists() && thumbFile.length() > 0
-
-                VaultMedia(
-                    id = id,
-                    name = name,
-                    type = type,
-                    mime = mime,
-                    timestamp = timestamp,
-                    date = date,
-                    isFavorite = isFavorite,
-                    size = realSize,
-                    albumId = albumId,
-                    hasThumbnail = hasThumb
-                )
-            }
+            val restoredMediaList = buildRestoredMediaList(parsedManifest.rawMediaJsonArray)
 
             coroutineContext.ensureActive()
             onProgress(0.95f, "Menyimpan data album & media...")
@@ -968,7 +1279,7 @@ class VaultRepository(
             val currentSalt = vaultDao.getSetting("pin_salt")?.value
 
             vaultDao.restoreDatabaseTransaction(
-                albums = albumsToRestore,
+                albums = parsedManifest.albums,
                 mediaList = restoredMediaList,
                 currentPinHash = currentPinHash,
                 currentSalt = currentSalt
@@ -987,7 +1298,7 @@ class VaultRepository(
         }
     }
 
-    // Stream-based restore helper: Stages stream to temporary cache file once, then runs ultra-fast parallel engine
+    // 1-Pass Streaming Restore Engine (no temp copy when manifest.json is first, instant password check, bounded parallel workers)
     suspend fun importBackup(
         streamProvider: () -> InputStream?,
         totalBytes: Long = -1L,
@@ -997,50 +1308,269 @@ class VaultRepository(
         val tempZip = File(context.cacheDir, "restore_temp.zip")
         var shouldKeepTemp = false
         try {
-            // Check if staged tempZip is already present from password check
-            if (!tempZip.exists() || tempZip.length() == 0L) {
-                onProgress(0.01f, "Membaca berkas cadangan...")
-                val stream = try {
+            // Reuse staged tempZip only if a prior reordered-ZIP fallback left it for password entry
+            if (tempZip.exists() && tempZip.length() > 0L) {
+                val result = importBackup(tempZip, password, onProgress)
+                if (result is BackupImportResult.PasswordRequired) {
+                    shouldKeepTemp = true
+                }
+                return@withContext result
+            }
+
+            onProgress(0.01f, "Memeriksa arsip cadangan...")
+            val rawStream = try {
+                streamProvider()
+            } catch (e: Exception) {
+                null
+            } ?: return@withContext BackupImportResult.Error("Gagal membuka berkas cadangan")
+
+            val countingStream = CountingInputStream(rawStream)
+            var parsedManifest: ParsedManifest? = null
+            var needsFallbackToFile = false
+            var extractedCount = 0
+            var skippedCount = 0
+
+            ZipInputStream(BufferedInputStream(countingStream, zipStreamIoBufferBytes)).use { zis ->
+                val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                val smallChannel = Channel<SmallStreamTask>(capacity = 6)
+                var workersStarted = false
+                val workers = mutableListOf<kotlinx.coroutines.Job>()
+
+                try {
+                    coroutineScope {
+                        var lastProgressTime = 0L
+                        val smallThresholdInt = smallEntryThresholdBytes.toInt()
+                        val readChunkBuf = ByteArray(65536)
+
+                        while (true) {
+                            ensureActive()
+                            val entry = zis.nextEntry ?: break
+                            val entryName = entry.name
+                            if (entry.isDirectory) {
+                                zis.closeEntry()
+                                continue
+                            }
+
+                            if (parsedManifest == null) {
+                                if (entryName == "manifest.json") {
+                                    val manifestBytes = readZipEntryBytes(zis)
+                                    zis.closeEntry()
+                                    val manifestText = String(manifestBytes, Charsets.UTF_8)
+                                    val manifest = when (val res = parseManifestJson(manifestText, password)) {
+                                        is ManifestParseResult.Err -> throw EarlyImportTermination(res.error)
+                                        is ManifestParseResult.Ok -> res.manifest
+                                    }
+                                    parsedManifest = manifest
+                                    onProgress(0.03f, "Mengekstrak cadangan...")
+
+                                    workersStarted = true
+                                    repeat(workerCount) {
+                                        workers.add(
+                                            launch(Dispatchers.IO) {
+                                                for (task in smallChannel) {
+                                                    ensureActive()
+                                                    extractBytesToFile(
+                                                        rawBytes = task.rawBytes,
+                                                        targetFile = task.targetFile,
+                                                        isEncrypted = task.isEncrypted,
+                                                        backupSecretKey = manifest.backupSecretKey
+                                                    )
+                                                }
+                                            }
+                                        )
+                                    }
+                                    continue
+                                } else {
+                                    // External ZIP where manifest.json is not first entry -> fallback safely
+                                    needsFallbackToFile = true
+                                    break
+                                }
+                            }
+
+                            if (entryName == "manifest.json") {
+                                zis.closeEntry()
+                                continue
+                            }
+
+                            val manifest = parsedManifest!!
+                            when (val resolved = resolveTargetEntry(entryName, manifest.mediaMap)) {
+                                EntryTarget.Ignore -> {
+                                    zis.closeEntry()
+                                }
+                                EntryTarget.SkipIdentical -> {
+                                    skippedCount++
+                                    zis.closeEntry()
+                                }
+                                is EntryTarget.Extract -> {
+                                    val baos = ByteArrayOutputStream()
+                                    var totalEntryRead = 0
+                                    var isLargeEntry = false
+
+                                    while (true) {
+                                        val r = zis.read(readChunkBuf)
+                                        if (r == -1) break
+                                        baos.write(readChunkBuf, 0, r)
+                                        totalEntryRead += r
+                                        if (totalEntryRead > smallThresholdInt) {
+                                            isLargeEntry = true
+                                            break
+                                        }
+                                    }
+
+                                    if (!isLargeEntry) {
+                                        smallChannel.send(
+                                            SmallStreamTask(
+                                                targetFile = resolved.targetFile,
+                                                rawBytes = baos.toByteArray(),
+                                                isEncrypted = manifest.isEncrypted
+                                            )
+                                        )
+                                    } else {
+                                        val largeChannel = Channel<StreamChunk>(capacity = 6)
+                                        val writerJob = launch(Dispatchers.IO) {
+                                            extractChunkChannelToFile(
+                                                chunks = largeChannel,
+                                                targetFile = resolved.targetFile,
+                                                isEncrypted = manifest.isEncrypted,
+                                                backupSecretKey = manifest.backupSecretKey
+                                            )
+                                        }
+                                        try {
+                                            val prefix = baos.toByteArray()
+                                            largeChannel.send(StreamChunk(prefix, prefix.size, prefix.size))
+                                            val largeBuf = ByteArray(streamBufferBytes)
+                                            var r: Int
+                                            while (zis.read(largeBuf).also { r = it } != -1) {
+                                                ensureActive()
+                                                largeChannel.send(StreamChunk(largeBuf.copyOf(r), r, r))
+                                                val now = System.currentTimeMillis()
+                                                if (now - lastProgressTime > 150) {
+                                                    lastProgressTime = now
+                                                    val mb = countingStream.bytesRead / (1024f * 1024f)
+                                                    val progress = if (totalBytes > 0L) {
+                                                        0.03f + (countingStream.bytesRead.toFloat() / totalBytes.toFloat() * 0.90f).coerceIn(0f, 0.90f)
+                                                    } else {
+                                                        val approxTotal = (manifest.rawMediaJsonArray.length() * 2).coerceAtLeast(1)
+                                                        0.03f + ((extractedCount + skippedCount).toFloat() / approxTotal * 0.90f).coerceIn(0f, 0.90f)
+                                                    }
+                                                    val skipInfo = if (skippedCount > 0) " ($skippedCount dilewati)" else ""
+                                                    onProgress(progress, "Memulihkan streaming (${String.format(java.util.Locale.US, "%.1f", mb)} MB)$skipInfo...")
+                                                }
+                                            }
+                                        } finally {
+                                            largeChannel.close()
+                                            writerJob.join()
+                                        }
+                                    }
+                                    extractedCount++
+                                    zis.closeEntry()
+                                }
+                            }
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressTime > 150) {
+                                lastProgressTime = now
+                                val mb = countingStream.bytesRead / (1024f * 1024f)
+                                val manifestNow = parsedManifest
+                                val progress = if (totalBytes > 0L) {
+                                    0.03f + (countingStream.bytesRead.toFloat() / totalBytes.toFloat() * 0.90f).coerceIn(0f, 0.90f)
+                                } else if (manifestNow != null) {
+                                    val approxTotal = (manifestNow.rawMediaJsonArray.length() * 2).coerceAtLeast(1)
+                                    0.03f + ((extractedCount + skippedCount).toFloat() / approxTotal * 0.90f).coerceIn(0f, 0.90f)
+                                } else {
+                                    0.03f
+                                }
+                                val skipInfo = if (skippedCount > 0) " ($skippedCount dilewati)" else ""
+                                onProgress(progress, "Memulihkan streaming (${String.format(java.util.Locale.US, "%.1f", mb)} MB)$skipInfo...")
+                            }
+                        }
+
+                        smallChannel.close()
+                        if (workersStarted) {
+                            workers.joinAll()
+                        }
+                    }
+                } catch (early: EarlyImportTermination) {
+                    smallChannel.close()
+                    return@withContext early.result
+                } finally {
+                    smallChannel.close()
+                }
+            }
+
+            if (needsFallbackToFile) {
+                onProgress(0.02f, "Menyiapkan arsip cadangan (mode kompatibilitas)...")
+                val fallbackStream = try {
                     streamProvider()
                 } catch (e: Exception) {
                     null
-                } ?: return@withContext BackupImportResult.Error("Gagal membuka berkas cadangan")
+                } ?: return@withContext BackupImportResult.Error("Gagal membuka ulang berkas cadangan")
 
-                stream.use { input ->
-                    FileOutputStream(tempZip).buffered(524288).use { output ->
-                        val buf = ByteArray(524288)
+                fallbackStream.use { input ->
+                    FileOutputStream(tempZip).use { output ->
+                        val buf = ByteArray(streamBufferBytes)
                         var read: Int
                         var written = 0L
                         var lastProg = 0L
                         while (input.read(buf).also { read = it } != -1) {
+                            ensureActive()
                             output.write(buf, 0, read)
                             written += read
                             val now = System.currentTimeMillis()
                             if (now - lastProg > 200) {
                                 lastProg = now
                                 val mb = written / (1024f * 1024f)
-                                onProgress(0.02f, "Mempersiapkan arsip cadangan (${String.format(java.util.Locale.US, "%.1f", mb)} MB)...")
+                                val prog = if (totalBytes > 0L) {
+                                    0.02f + (written.toFloat() / totalBytes.toFloat() * 0.25f).coerceIn(0f, 0.25f)
+                                } else {
+                                    0.05f
+                                }
+                                onProgress(prog, "Menyiapkan arsip (${String.format(java.util.Locale.US, "%.1f", mb)} MB)...")
                             }
                         }
                         output.flush()
                     }
                 }
+
+                val result = importBackup(tempZip, password, onProgress)
+                if (result is BackupImportResult.PasswordRequired) {
+                    shouldKeepTemp = true
+                }
+                return@withContext result
             }
 
-            val result = importBackup(tempZip, password, onProgress)
-            if (result is BackupImportResult.PasswordRequired) {
-                shouldKeepTemp = true // Keep temp file so user doesn't have to re-stream after typing password
-            }
-            return@withContext result
+            val manifest = parsedManifest
+                ?: return@withContext BackupImportResult.Error("Format cadangan tidak valid (manifest.json tidak ditemukan)")
+
+            val restoredMediaList = buildRestoredMediaList(manifest.rawMediaJsonArray)
+
+            coroutineContext.ensureActive()
+            onProgress(0.95f, "Menyimpan data album & media...")
+
+            val currentPinHash = vaultDao.getSetting("pin")?.value
+            val currentSalt = vaultDao.getSetting("pin_salt")?.value
+
+            vaultDao.restoreDatabaseTransaction(
+                albums = manifest.albums,
+                mediaList = restoredMediaList,
+                currentPinHash = currentPinHash,
+                currentSalt = currentSalt
+            )
+
+            onProgress(1.0f, "Pemulihan selesai! ($extractedCount dipulihkan, $skippedCount dilewati)")
+            return@withContext BackupImportResult.Success
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            return@withContext BackupImportResult.Error("Gagal memproses berkas cadangan: ${e.localizedMessage}")
+            Log.e("VaultRepository", "Streaming restore failed: ${e.message}", e)
+            return@withContext BackupImportResult.Error("Gagal memproses berkas cadangan: ${e.localizedMessage ?: "Format tidak didukung"}")
         } finally {
             if (!shouldKeepTemp && tempZip.exists()) {
                 tempZip.delete()
             }
         }
     }
+
+    private class EarlyImportTermination(val result: BackupImportResult) : RuntimeException()
 
     // Overload for InputStream directly
     suspend fun importBackup(

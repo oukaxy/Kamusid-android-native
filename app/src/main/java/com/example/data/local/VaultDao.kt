@@ -57,6 +57,10 @@ interface VaultDao {
     @Query("UPDATE vault_media SET hasThumbnail = :hasThumbnail WHERE id = :id")
     suspend fun updateMediaThumbnail(id: String, hasThumbnail: Boolean)
 
+    @Transaction
+    @Query("UPDATE vault_media SET hasThumbnail = :hasThumbnail WHERE id IN (:ids)")
+    suspend fun updateMediaThumbnailsBatch(ids: List<String>, hasThumbnail: Boolean)
+
     @Query("UPDATE vault_media SET albumId = NULL WHERE albumId = :albumId")
     suspend fun clearAlbumIdFromMedia(albumId: String)
 

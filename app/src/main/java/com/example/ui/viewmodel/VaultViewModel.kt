@@ -26,9 +26,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
@@ -77,17 +80,26 @@ class VaultViewModel(val repository: VaultRepository) : ViewModel() {
     private val _curAlbumId = MutableStateFlow<String?>(null)
     val curAlbumId: StateFlow<String?> = _curAlbumId.asStateFlow()
 
-    private val _searchQuery = MutableStateFlow("")
-    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+    // Precomputed O(M) album cover map (oldest item per album) computed off the Main thread
+    val albumCovers: StateFlow<Map<String, VaultMedia>> = rawMedia
+        .map { mediaList ->
+            val covers = HashMap<String, VaultMedia>()
+            for (m in mediaList) {
+                val aid = m.albumId ?: continue
+                val existing = covers[aid]
+                if (existing == null || m.timestamp < existing.timestamp) {
+                    covers[aid] = m
+                }
+            }
+            covers
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    fun setSearchQuery(query: String) {
-        _searchQuery.value = query
-    }
-
-    // Reactive filtered and sorted media list
+    // Reactive filtered and sorted media list computed on Dispatchers.Default
     val filteredMedia: StateFlow<List<VaultMedia>> = combine(
-        rawMedia, _curFilter, _curSort, _curAlbumId, _searchQuery
-    ) { mediaList, filter, sort, albumId, query ->
+        rawMedia, _curFilter, _curSort, _curAlbumId
+    ) { mediaList, filter, sort, albumId ->
         var list = if (albumId != null) {
             mediaList.filter { it.albumId == albumId }
         } else {
@@ -102,10 +114,6 @@ class VaultViewModel(val repository: VaultRepository) : ViewModel() {
             else -> list
         }
 
-        if (query.isNotBlank()) {
-            list = list.filter { it.name.contains(query, ignoreCase = true) }
-        }
-
         when (sort) {
             "newest" -> list.sortedByDescending { it.timestamp }
             "oldest" -> list.sortedBy { it.timestamp }
@@ -113,9 +121,11 @@ class VaultViewModel(val repository: VaultRepository) : ViewModel() {
             "name" -> list.sortedBy { it.name.lowercase() }
             else -> list
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Statistics
+    // Statistics computed on Dispatchers.Default
     val statsRow: StateFlow<Stats> = rawMedia.combine(albums) { mediaList, albumList ->
         val totalSize = mediaList.sumOf { it.size }
         Stats(
@@ -124,7 +134,13 @@ class VaultViewModel(val repository: VaultRepository) : ViewModel() {
             favCount = mediaList.count { it.isFavorite },
             sizeString = formatFileSize(totalSize)
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Stats())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Stats())
+
+    fun getFastThumbnailFile(id: String): File = repository.getFastThumbnailFile(id)
+
+    suspend fun resolveMediaFile(id: String): File = repository.resolveMediaFile(id)
 
     // Disguise Dictionary state
     private val _currentDictionaryWord = MutableStateFlow(DictionaryDisguise.defaultWord)
@@ -857,9 +873,11 @@ class VaultViewModel(val repository: VaultRepository) : ViewModel() {
                     return@launch
                 }
 
-                val success = repository.exportBackup(outputStream, password) { progress, message ->
-                    _progressPercent.value = progress
-                    _progressMessage.value = message
+                val success = outputStream.use { stream ->
+                    repository.exportBackup(stream, password) { progress, message ->
+                        _progressPercent.value = progress
+                        _progressMessage.value = message
+                    }
                 }
 
                 if (success) {

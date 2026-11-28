@@ -49,14 +49,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
-import coil.ImageLoader
-import coil.decode.ImageDecoderDecoder
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.data.model.VaultMedia
 import com.example.ui.viewmodel.VaultViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.Dispatchers
 import java.io.File
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
@@ -77,16 +75,6 @@ fun LightboxScreen(
     var showDeleteConfirmation by remember { mutableStateOf(false) }
     var showSaveToGalleryDialog by remember { mutableStateOf(false) }
     var isVideoFullView by remember { mutableStateOf(false) }
-
-    val gifImageLoader = remember {
-        ImageLoader.Builder(context)
-            .components {
-                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                    add(ImageDecoderDecoder.Factory())
-                }
-            }
-            .build()
-    }
 
     val activity = context as? Activity
 
@@ -127,7 +115,6 @@ fun LightboxScreen(
                 LightboxPageItem(
                     media = media,
                     viewModel = viewModel,
-                    gifImageLoader = gifImageLoader,
                     isPlaying = page == pagerState.currentPage,
                     uiVisible = uiVisible,
                     onToggleUi = { uiVisible = !uiVisible },
@@ -410,7 +397,6 @@ fun MetadataBadge(text: String) {
 @Composable
 fun ZoomableImage(
     mediaFile: File,
-    imageLoader: ImageLoader,
     onToggleUi: () -> Unit,
     onZoomChange: (Boolean) -> Unit = {}
 ) {
@@ -576,9 +562,16 @@ fun ZoomableImage(
             },
         contentAlignment = Alignment.Center
     ) {
+        val context = LocalContext.current
+        val imageRequest = remember(mediaFile.absolutePath) {
+            ImageRequest.Builder(context)
+                .data(mediaFile)
+                .size(2560)
+                .precision(Precision.INEXACT)
+                .build()
+        }
         AsyncImage(
-            model = mediaFile,
-            imageLoader = imageLoader,
+            model = imageRequest,
             contentDescription = null,
             contentScale = ContentScale.Fit,
             modifier = Modifier
@@ -597,35 +590,32 @@ fun ZoomableImage(
 fun LightboxPageItem(
     media: VaultMedia,
     viewModel: VaultViewModel,
-    gifImageLoader: ImageLoader,
     isPlaying: Boolean,
     uiVisible: Boolean,
     onToggleUi: () -> Unit,
     isVideoFullView: Boolean,
     onZoomChange: (Boolean) -> Unit
 ) {
-    var decryptedFile by remember(media.id) {
-        val direct = viewModel.repository.getMediaFile(media.id)
-        mutableStateOf(if (direct.exists()) direct else null)
+    val decryptedFile by produceState<File?>(initialValue = null, key1 = media.id) {
+        value = viewModel.resolveMediaFile(media.id)
     }
-    var isDecrypting by remember(media.id) { mutableStateOf(decryptedFile == null) }
-
-    LaunchedEffect(media.id) {
-        if (decryptedFile == null) {
-            isDecrypting = true
-            val file = withContext(Dispatchers.IO) {
-                viewModel.repository.getMediaFile(media.id)
-            }
-            decryptedFile = file
-            isDecrypting = false
-        }
+    val posterFile = remember(media.id, media.hasThumbnail) {
+        if (media.hasThumbnail) viewModel.getFastThumbnailFile(media.id) else null
     }
 
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
-        if (isDecrypting || decryptedFile == null) {
+        if (decryptedFile == null) {
+            if (posterFile != null) {
+                AsyncImage(
+                    model = posterFile,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
             CircularProgressIndicator(
                 color = Color(0xFFC9A84C),
                 modifier = Modifier.size(40.dp)
@@ -636,6 +626,7 @@ fun LightboxPageItem(
                 "video" -> {
                     VideoPlayerWidget(
                         mediaFile = file,
+                        posterFile = posterFile,
                         isPlaying = isPlaying,
                         uiVisible = uiVisible,
                         onToggleUi = onToggleUi,
@@ -646,7 +637,6 @@ fun LightboxPageItem(
                 else -> {
                     ZoomableImage(
                         mediaFile = file,
-                        imageLoader = gifImageLoader,
                         onToggleUi = onToggleUi,
                         onZoomChange = onZoomChange
                     )
@@ -659,6 +649,7 @@ fun LightboxPageItem(
 @Composable
 fun VideoPlayerWidget(
     mediaFile: File,
+    posterFile: File? = null,
     isPlaying: Boolean,
     uiVisible: Boolean,
     onToggleUi: () -> Unit,
@@ -668,6 +659,7 @@ fun VideoPlayerWidget(
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var isVideoPaused by remember { mutableStateOf(false) }
     var isVideoPathSet by remember { mutableStateOf(false) }
+    var isVideoReady by remember(mediaFile.absolutePath) { mutableStateOf(false) }
     var hasVideoError by remember(mediaFile.absolutePath) { mutableStateOf(false) }
     var lastPosition by rememberSaveable(mediaFile.absolutePath) { mutableStateOf(0) }
 
@@ -692,6 +684,7 @@ fun VideoPlayerWidget(
         userScale = 1f
         userOffset = androidx.compose.ui.geometry.Offset.Zero
         hasVideoError = false
+        isVideoReady = false
         scaleAnim.snapTo(1f)
         offsetXAnim.snapTo(0f)
         offsetYAnim.snapTo(0f)
@@ -755,6 +748,7 @@ fun VideoPlayerWidget(
         val videoView = videoViewRef ?: return@LaunchedEffect
         if (isPlaying) {
             hasVideoError = false
+            isVideoReady = false
             videoView.setVideoPath(mediaFile.absolutePath)
             isVideoPathSet = true
             if (lastPosition > 0) {
@@ -763,6 +757,7 @@ fun VideoPlayerWidget(
             videoView.start()
             isVideoPaused = false
         } else {
+            isVideoReady = false
             if (isVideoPathSet) {
                 if (videoView.isPlaying || isVideoPaused) {
                     lastPosition = videoView.currentPosition
@@ -781,6 +776,9 @@ fun VideoPlayerWidget(
             while (true) {
                 videoViewRef?.let { videoView ->
                     if (videoView.isPlaying) {
+                        if (!isVideoReady) {
+                            isVideoReady = true
+                        }
                         if (!isDragging) {
                             currentPosition = videoView.currentPosition
                         }
@@ -917,6 +915,12 @@ fun VideoPlayerWidget(
                         mp.isLooping = true
                         videoWidth = mp.videoWidth
                         videoHeight = mp.videoHeight
+                        mp.setOnInfoListener { _, what, _ ->
+                            if (what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                                isVideoReady = true
+                            }
+                            false
+                        }
                         if (lastPosition > 0) {
                             seekTo(lastPosition)
                         }
@@ -941,6 +945,22 @@ fun VideoPlayerWidget(
                 // Empty - kept extremely lightweight to prevent recomposition bottlenecks
             }
         )
+
+        if (!isVideoReady && !hasVideoError && posterFile != null) {
+            AsyncImage(
+                model = posterFile,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = totalScale,
+                        scaleY = totalScale,
+                        translationX = offsetXAnim.value,
+                        translationY = offsetYAnim.value
+                    )
+            )
+        }
 
         if (hasVideoError) {
             Card(

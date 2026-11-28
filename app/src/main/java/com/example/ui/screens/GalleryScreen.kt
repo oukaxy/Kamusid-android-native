@@ -63,30 +63,27 @@ fun GalleryScreen(
     // ViewModel Flows
     val albumsList by viewModel.albums.collectAsState()
     val mediaList by viewModel.filteredMedia.collectAsState()
-    val rawMediaList by viewModel.rawMedia.collectAsState()
+    val albumCovers by viewModel.albumCovers.collectAsState()
     val stats by viewModel.statsRow.collectAsState()
     val curFilter by viewModel.curFilter.collectAsState()
     val curSort by viewModel.curSort.collectAsState()
     val curAlbumId by viewModel.curAlbumId.collectAsState()
-    val searchQuery by viewModel.searchQuery.collectAsState()
 
     val isMultiSelect by viewModel.isMultiSelectMode.collectAsState()
     val selectedIds by viewModel.selectedIds.collectAsState()
 
     val gridColumns by viewModel.gridColumns.collectAsState()
 
-    // Track changes to reset scroll only when user changes albums, search, filter or sort
+    // Track changes to reset scroll only when user changes albums, filter or sort
     var lastAlbumId by remember { mutableStateOf(curAlbumId) }
     var lastFilter by remember { mutableStateOf(curFilter) }
     var lastSort by remember { mutableStateOf(curSort) }
-    var lastSearchQuery by remember { mutableStateOf(searchQuery) }
 
-    LaunchedEffect(curAlbumId, curFilter, curSort, searchQuery) {
-        if (lastAlbumId != curAlbumId || lastFilter != curFilter || lastSort != curSort || lastSearchQuery != searchQuery) {
+    LaunchedEffect(curAlbumId, curFilter, curSort) {
+        if (lastAlbumId != curAlbumId || lastFilter != curFilter || lastSort != curSort) {
             lastAlbumId = curAlbumId
             lastFilter = curFilter
             lastSort = curSort
-            lastSearchQuery = searchQuery
             if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
                 gridState.scrollToItem(0)
             }
@@ -227,54 +224,6 @@ fun GalleryScreen(
                 }
             }
 
-            // Search Bar
-            TextField(
-                value = searchQuery,
-                onValueChange = { viewModel.setSearchQuery(it) },
-                placeholder = { Text("Cari berkas rahasia...", fontSize = 12.sp) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = "Cari",
-                        tint = if (searchQuery.isNotEmpty()) gold else Color.Gray,
-                        modifier = Modifier.size(16.dp)
-                    )
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(
-                            onClick = { viewModel.setSearchQuery("") },
-                            modifier = Modifier.size(24.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Hapus",
-                                tint = Color.Gray,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                },
-                singleLine = true,
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = cardBg,
-                    unfocusedContainerColor = cardBg,
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedPlaceholderColor = Color.Gray,
-                    unfocusedPlaceholderColor = Color.Gray,
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                    cursorColor = gold
-                ),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-                    .height(48.dp)
-                    .border(1.dp, borderCol, RoundedCornerShape(20.dp))
-            )
-
             // 4. Filters & Controls Row (Horizontal Scroll for no cutoff)
             Row(
                 modifier = Modifier
@@ -374,20 +323,26 @@ fun GalleryScreen(
             ) {
                 // If on Home and not filtering files specifically, show Albums list at the top
                 if (curAlbumId == null && curFilter == "all") {
-                    item(span = { GridItemSpan(gridColumns) }) {
+                    item(
+                        key = "header_albums",
+                        span = { GridItemSpan(gridColumns) },
+                        contentType = { "header" }
+                    ) {
                         SectionHeader("ALBUMS (${albumsList.size})")
                     }
 
                     // Render Album cards
-                    items(albumsList, key = { it.id }) { alb ->
-                        val firstMedia = remember(alb.id, rawMediaList) {
-                            rawMediaList.filter { it.albumId == alb.id }
-                                .minByOrNull { it.timestamp }
-                        }
+                    items(
+                        items = albumsList,
+                        key = { "album_${it.id}" },
+                        contentType = { "album" }
+                    ) { alb ->
+                        val firstMedia = albumCovers[alb.id]
                         AlbumCard(
                             album = alb,
                             firstMedia = firstMedia,
-                            viewModel = viewModel,
+                            fastThumbnailFile = viewModel::getFastThumbnailFile,
+                            resolveMediaFile = viewModel::resolveMediaFile,
                             onClick = { viewModel.enterAlbum(alb.id) },
                             onRename = { showRenameAlbumDialog = alb },
                             onDelete = { showDeleteAlbumDialog = alb }
@@ -395,7 +350,10 @@ fun GalleryScreen(
                     }
 
                     // "+" Album card
-                    item {
+                    item(
+                        key = "btn_new_album",
+                        contentType = { "new_album" }
+                    ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -413,14 +371,22 @@ fun GalleryScreen(
                         }
                     }
 
-                    item(span = { GridItemSpan(gridColumns) }) {
+                    item(
+                        key = "header_untagged",
+                        span = { GridItemSpan(gridColumns) },
+                        contentType = { "header" }
+                    ) {
                         SectionHeader("TANPA ALBUM (${mediaList.size})")
                     }
                 }
 
                 // Render Media items
                 if (mediaList.isEmpty()) {
-                    item(span = { GridItemSpan(gridColumns) }) {
+                    item(
+                        key = "empty_state",
+                        span = { GridItemSpan(gridColumns) },
+                        contentType = { "empty" }
+                    ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -433,41 +399,25 @@ fun GalleryScreen(
                                 modifier = Modifier.padding(24.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Search,
+                                    imageVector = Icons.Default.PhotoLibrary,
                                     contentDescription = null,
                                     tint = Color.Gray.copy(alpha = 0.5f),
                                     modifier = Modifier.size(48.dp)
                                 )
                                 Text(
-                                    text = if (searchQuery.isNotBlank()) {
-                                        "Tidak ada hasil pencarian untuk\n\"$searchQuery\"."
-                                    } else {
-                                        "Vault masih kosong.\nKetuk tombol + di atas untuk menyimpan foto & video rahasiamu."
-                                    },
+                                    text = "Vault masih kosong.\nKetuk tombol + di atas untuk menyimpan foto & video rahasiamu.",
                                     color = Color.Gray,
                                     fontSize = 12.sp,
                                     textAlign = TextAlign.Center,
                                     lineHeight = 18.sp
                                 )
-                                if (searchQuery.isNotBlank()) {
-                                    OutlinedButton(
-                                        onClick = { viewModel.setSearchQuery("") },
-                                        border = BorderStroke(1.dp, gold.copy(alpha = 0.5f)),
-                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = gold),
-                                        shape = RoundedCornerShape(16.dp),
-                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(32.dp)
-                                    ) {
-                                        Text("Hapus Pencarian", fontSize = 11.sp)
-                                    }
-                                }
                             }
                         }
                     }
                 } else {
                     items(
                         count = mediaList.size,
-                        key = { index -> mediaList[index].id },
+                        key = { index -> "media_${mediaList[index].id}" },
                         contentType = { "media" }
                     ) { index ->
                         val media = mediaList[index]
@@ -477,7 +427,8 @@ fun GalleryScreen(
                             media = media,
                             isSelected = isSelected,
                             isSelectMode = isMultiSelect,
-                            viewModel = viewModel,
+                            fastThumbnailFile = viewModel::getFastThumbnailFile,
+                            resolveMediaFile = viewModel::resolveMediaFile,
                             onClick = {
                                 if (isMultiSelect) {
                                     viewModel.toggleSelectId(media.id)
@@ -867,10 +818,51 @@ fun FilterTab(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
+private fun rememberVaultThumbnailRequest(
+    media: VaultMedia,
+    cacheKeyPrefix: String,
+    targetSizePx: Int,
+    crossfade: Boolean,
+    fastThumbnailFile: (String) -> File,
+    resolveMediaFile: suspend (String) -> File
+): ImageRequest? {
+    val context = LocalContext.current
+    val resolvedFile by produceState<File?>(
+        initialValue = if (media.hasThumbnail) fastThumbnailFile(media.id) else null,
+        key1 = media.id,
+        key2 = media.hasThumbnail
+    ) {
+        if (!media.hasThumbnail) {
+            value = resolveMediaFile(media.id)
+        }
+    }
+
+    return remember(media.id, media.hasThumbnail, resolvedFile, cacheKeyPrefix, targetSizePx, crossfade) {
+        resolvedFile?.let { file ->
+            val key = "${cacheKeyPrefix}_${media.id}_${media.hasThumbnail}"
+            ImageRequest.Builder(context)
+                .data(file)
+                .crossfade(crossfade)
+                .size(targetSizePx)
+                .bitmapConfig(Bitmap.Config.RGB_565)
+                .memoryCacheKey(key)
+                .diskCachePolicy(if (media.hasThumbnail) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED)
+                .apply {
+                    if (!media.hasThumbnail) {
+                        diskCacheKey(key)
+                    }
+                }
+                .build()
+        }
+    }
+}
+
+@Composable
 fun AlbumCard(
     album: Album,
     firstMedia: VaultMedia?,
-    viewModel: VaultViewModel,
+    fastThumbnailFile: (String) -> File,
+    resolveMediaFile: suspend (String) -> File,
     onClick: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit
@@ -887,19 +879,14 @@ fun AlbumCard(
             .clickable { onClick() }
     ) {
         if (firstMedia != null) {
-            val context = LocalContext.current
-            val model = remember(firstMedia.id, firstMedia.hasThumbnail) {
-                val thumbFile = viewModel.repository.getThumbnailFile(firstMedia.id)
-                val mainFile = viewModel.repository.getMediaFile(firstMedia.id)
-                ImageRequest.Builder(context)
-                    .data(if (firstMedia.hasThumbnail) thumbFile else mainFile)
-                    .crossfade(true)
-                    .size(250) // Force downscale to 250px square for album list
-                    .bitmapConfig(Bitmap.Config.RGB_565) // Optimize memory footprint
-                    .memoryCacheKey("album_${album.id}_${firstMedia.id}")
-                    .diskCacheKey("album_${album.id}_${firstMedia.id}")
-                    .build()
-            }
+            val model = rememberVaultThumbnailRequest(
+                media = firstMedia,
+                cacheKeyPrefix = "album_${album.id}",
+                targetSizePx = 250,
+                crossfade = true,
+                fastThumbnailFile = fastThumbnailFile,
+                resolveMediaFile = resolveMediaFile
+            )
 
             AsyncImage(
                 model = model,
@@ -1007,7 +994,8 @@ fun MediaThumbnailCard(
     media: VaultMedia,
     isSelected: Boolean,
     isSelectMode: Boolean,
-    viewModel: VaultViewModel,
+    fastThumbnailFile: (String) -> File,
+    resolveMediaFile: suspend (String) -> File,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -1033,33 +1021,24 @@ fun MediaThumbnailCard(
         0.dp
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clip(RoundedCornerShape(cornerRadius))
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick
-            )
-    ) {
-        // Thumbnail Image
-        val context = LocalContext.current
-        val model = remember(media.id, media.hasThumbnail) {
-            val fileToLoad = if (media.hasThumbnail) {
-                viewModel.repository.getThumbnailFile(media.id)
-            } else {
-                viewModel.repository.getMediaFile(media.id)
-            }
-            ImageRequest.Builder(context)
-                .data(fileToLoad)
-                .crossfade(false)
-                .size(240) // Optimal downscale for smooth grid
-                .bitmapConfig(Bitmap.Config.RGB_565) // Halves memory footprint
-                .memoryCacheKey("thumb_${media.id}")
-                .diskCacheKey("thumb_${media.id}")
-                .build()
-        }
+    val boxModifier = Modifier
+        .fillMaxWidth()
+        .aspectRatio(1f)
+        .let { if (cornerRadius > 0.dp) it.clip(RoundedCornerShape(cornerRadius)) else it }
+        .combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+
+    Box(modifier = boxModifier) {
+        val model = rememberVaultThumbnailRequest(
+            media = media,
+            cacheKeyPrefix = "thumb",
+            targetSizePx = 240,
+            crossfade = false,
+            fastThumbnailFile = fastThumbnailFile,
+            resolveMediaFile = resolveMediaFile
+        )
         AsyncImage(
             model = model,
             contentDescription = media.name,
