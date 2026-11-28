@@ -235,7 +235,13 @@ class ZipChannelReader private constructor(
         val extraLen = lfhBuf.getShort(28).toInt() and 0xFFFF
         val dataOffset = entry.localHeaderOffset + 30L + nameLen + extraLen
 
-        val sliceStream = ChannelSliceInputStream(channel, dataOffset, entry.compressedSize)
+        val isDeflated = entry.method == METHOD_DEFLATED
+        val sliceStream = ChannelSliceInputStream(
+            channel = channel,
+            startOffset = dataOffset,
+            length = entry.compressedSize,
+            appendDummyByte = isDeflated
+        )
         return when (entry.method) {
             METHOD_STORED -> CrcVerifyingInputStream(sliceStream, entry.crc32, entry.uncompressedSize)
             METHOD_DEFLATED -> {
@@ -258,9 +264,11 @@ class ZipChannelReader private constructor(
     private class ChannelSliceInputStream(
         private val channel: FileChannel,
         private val startOffset: Long,
-        private val length: Long
+        private val length: Long,
+        private val appendDummyByte: Boolean = false
     ) : InputStream() {
         private var readPos = 0L
+        private var dummyEmitted = false
         private val singleByte = ByteArray(1)
 
         override fun read(): Int {
@@ -271,7 +279,14 @@ class ZipChannelReader private constructor(
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (len == 0) return 0
             val remaining = length - readPos
-            if (remaining <= 0L) return -1
+            if (remaining <= 0L) {
+                if (appendDummyByte && !dummyEmitted) {
+                    dummyEmitted = true
+                    b[off] = 0
+                    return 1
+                }
+                return -1
+            }
 
             val toRead = minOf(len.toLong(), remaining).toInt()
             val buf = ByteBuffer.wrap(b, off, toRead)

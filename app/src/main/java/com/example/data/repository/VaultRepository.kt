@@ -1376,37 +1376,41 @@ class VaultRepository(
                 if (pfd != null) {
                     var channelReader: ZipChannelReader? = null
                     var openStreamError: BackupImportResult? = null
-                    pfd.use { descriptor ->
-                        FileInputStream(descriptor.fileDescriptor).use { fis ->
-                            try {
-                                onProgress(0.02f, "Membaca indeks arsip cadangan...")
-                                channelReader = ZipChannelReader.open(fis.channel)
-                            } catch (e: Exception) {
-                                if (e is kotlinx.coroutines.CancellationException) throw e
-                                Log.w("VaultRepository", "FileChannel ZIP open failed, falling back to stream: ${e.message}")
+                    val autoFis = try {
+                        ParcelFileDescriptor.AutoCloseInputStream(pfd)
+                    } catch (e: Exception) {
+                        try { pfd.close() } catch (_: Exception) {}
+                        null
+                    }
+                    autoFis?.use { fis ->
+                        try {
+                            onProgress(0.02f, "Membaca indeks arsip cadangan...")
+                            channelReader = ZipChannelReader.open(fis.channel)
+                        } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            Log.w("VaultRepository", "FileChannel ZIP open failed, falling back to stream: ${e.message}")
+                        }
+
+                        val reader = channelReader
+                        if (reader != null) {
+                            val manifestEntry = reader.getEntry("manifest.json")
+                            if (manifestEntry == null) {
+                                openStreamError = BackupImportResult.Error("Format cadangan tidak valid (manifest.json tidak ditemukan)")
+                                return@use
                             }
 
-                            val reader = channelReader
-                            if (reader != null) {
-                                val manifestEntry = reader.getEntry("manifest.json")
-                                if (manifestEntry == null) {
-                                    openStreamError = BackupImportResult.Error("Format cadangan tidak valid (manifest.json tidak ditemukan)")
-                                    return@use
-                                }
+                            val manifestText = reader.openEntryStream(manifestEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                            val entryNames = reader.orderedEntries.filter { !it.isDirectory }.map { it.name }
+                            val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
 
-                                val manifestText = reader.openEntryStream(manifestEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
-                                val entryNames = reader.orderedEntries.filter { !it.isDirectory }.map { it.name }
-                                val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-
-                                openStreamError = runParallelZipRestore(
-                                    manifestText = manifestText,
-                                    entryNames = entryNames,
-                                    openEntryStream = { name -> reader.getEntry(name)?.let { reader.openEntryStream(it) } },
-                                    workerCount = workerCount,
-                                    password = password,
-                                    onProgress = onProgress
-                                )
-                            }
+                            openStreamError = runParallelZipRestore(
+                                manifestText = manifestText,
+                                entryNames = entryNames,
+                                openEntryStream = { name -> reader.getEntry(name)?.let { reader.openEntryStream(it) } },
+                                workerCount = workerCount,
+                                password = password,
+                                onProgress = onProgress
+                            )
                         }
                     }
                     if (openStreamError != null) {
@@ -1500,7 +1504,7 @@ class VaultRepository(
                                     zis.closeEntry()
                                 }
                                 is EntryTarget.Extract -> {
-                                    val initialCap = entry.size.toInt().coerceIn(65536, smallThresholdInt)
+                                    val initialCap = entry.size.coerceIn(65536L, smallEntryThresholdBytes).toInt()
                                     val baos = ByteArrayOutputStream(initialCap)
                                     var totalEntryRead = 0
                                     var isLargeEntry = false
