@@ -1,0 +1,53 @@
+<resources>
+    <string name="app_name">KamusID</string>
+    <string name="app_title">KamusID</string>
+    <string name="enter_pin">Masukkan PIN Vault</string>
+    <string name="create_pin">Buat PIN Vault 4 Angka Baru</string>
+    <string name="wrong_pin">PIN Salah!</string>
+    <string name="pin_lockout">Vault Dikunci Sementara</string>
+
+    <!-- Navigation & Tabs -->
+    <string name="tab_all">Semua Berkas</string>
+    <string name="tab_photos">Foto</string>
+    <string name="tab_videos">Video</string>
+    <string name="tab_gifs">GIF</string>
+    <string name="tab_favorites">Favorit</string>
+    <string name="tab_albums">Album</string>
+
+    <!-- Sorting -->
+    <string name="sort_newest">Terbaru</string>
+    <string name="sort_oldest">Terlama</string>
+    <string name="sort_largest">Ukuran Terbesar</string>
+    <string name="sort_name">Nama A-Z</string>
+
+    <!-- Actions -->
+    <string name="action_add_media">Tambah Media</string>
+    <string name="action_create_album">Buat Album Baru</string>
+    <string name="action_rename_album">Ganti Nama Album</string>
+    <string name="action_delete_album">Hapus Album</string>
+    <string name="action_delete">Hapus</string>
+    <string name="action_move">Pindah Ke Album</string>
+    <string name="action_favorite">Favoritkan</string>
+    <string name="action_cancel">Batal</string>
+    <string name="action_save">Simpan</string>
+    <string name="action_backup">Backup Vault</string>
+    <string name="action_restore">Pemulihan Data</string>
+    <string name="action_reset">Reset Semua Data</string>
+
+    <!-- Backup & Restore Messages -->
+    <string name="backup_preparing">Menyiapkan berkas cadangan...</string>
+    <string name="backup_checksumming">Menghitung checksum secara paralel...</string>
+    <string name="backup_success">Backup selesai successfully!</string>
+    <string name="backup_failed">Proses backup gagal!</string>
+    <string name="restore_unzipping">Mengekstrak cadangan (single-pass stream)...</string>
+    <string name="restore_verifying">Memverifikasi integritas berkas secara paralel...</string>
+    <string name="restore_success">Pemulihan selesai! Memuat ulang...</string>
+    <string name="restore_failed">Pemulihan gagal!</string>
+
+    <!-- Settings & Lock -->
+    <string name="setting_biometrics">Kunci Sidik Jari</string>
+    <string name="setting_auto_lock">Kunci Otomatis saat Keluar</string>
+    <string name="setting_change_pin">Ubah PIN Vault</string>
+    <string name="setting_timelock">Time-LockVault</string>
+    <string name="timelock_active">Time-Lock Aktif! Vault dikunci sampai tenggat waktu.</string>
+</resources>

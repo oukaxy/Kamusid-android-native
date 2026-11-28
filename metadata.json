@@ -1,0 +1,6 @@
+{
+  "name": "KamusID",
+  "description": "Kamus Bahasa Indonesia-Inggris dengan Private Gallery Vault",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

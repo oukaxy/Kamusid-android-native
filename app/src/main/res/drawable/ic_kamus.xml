@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="256dp"
+    android:height="256dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <!-- Rounded Background Card -->
+    <path
+        android:fillColor="#F5F8F3"
+        android:pathData="M48,0 H208 A48,48 0 0,1 256,48 V208 A48,48 0 0,1 208,256 H48 A48,48 0 0,1 0,208 V48 A48,48 0 0,1 48,0 Z" />
+
+    <!-- Halaman buku -->
+    <path
+        android:fillColor="#08743A"
+        android:pathData="M61 57 Q61 49 70 49 H184 Q199 49 199 64 V190 Q199 201 187 201 H78 Q61 201 61 185 Z" />
+
+    <!-- Sampul buku -->
+    <path
+        android:fillColor="#159447"
+        android:pathData="M61 57 Q61 49 70 49 H179 Q195 49 195 65 V175 Q195 187 182 187 H78 Q61 187 61 202 Z" />
+
+    <!-- Punggung buku -->
+    <path
+        android:fillColor="#08743A"
+        android:pathData="M61 57 Q61 49 70 49 H86 V194 H78 Q61 194 61 202 Z" />
+
+    <!-- Garis teks -->
+    <path
+        android:fillColor="#E8F5E9"
+        android:pathData="M107.5,88 H167.5 A4.5,4.5 0 0,1 172,92.5 V92.5 A4.5,4.5 0 0,1 167.5,97 H107.5 A4.5,4.5 0 0,1 103,92.5 V92.5 A4.5,4.5 0 0,1 107.5,88 Z" />
+    <path
+        android:fillColor="#E8F5E9"
+        android:pathData="M107.5,109 H147.5 A4.5,4.5 0 0,1 152,113.5 V113.5 A4.5,4.5 0 0,1 147.5,118 H107.5 A4.5,4.5 0 0,1 103,113.5 V113.5 A4.5,4.5 0 0,1 107.5,109 Z" />
+
+    <!-- Detail halaman -->
+    <path
+        android:fillColor="#E8F5E9"
+        android:pathData="M78 187 H182 Q195 187 195 199 V204 Q195 216 182 216 H78 Q61 216 61 201 Q61 187 78 187 Z" />
+    <path
+        android:fillColor="#B8DCC0"
+        android:pathData="M85.5,199 H171.5 A2.5,2.5 0 0,1 174,201.5 V201.5 A2.5,2.5 0 0,1 171.5,204 H85.5 A2.5,2.5 0 0,1 83,201.5 V201.5 A2.5,2.5 0 0,1 85.5,199 Z" />
+</vector>
