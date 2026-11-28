@@ -937,6 +937,13 @@ class VaultViewModel(val repository: VaultRepository) : ViewModel() {
                     }
                 } else {
                     repository.importBackup(
+                        pfdProvider = {
+                            try {
+                                context.contentResolver.openFileDescriptor(uri, "r")
+                            } catch (e: Exception) {
+                                null
+                            }
+                        },
                         streamProvider = { context.contentResolver.openInputStream(uri) },
                         totalBytes = totalBytes,
                         password = password

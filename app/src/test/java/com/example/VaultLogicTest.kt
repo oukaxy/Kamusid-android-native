@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.os.ParcelFileDescriptor
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AppDatabase
@@ -9,6 +10,7 @@ import com.example.data.model.VaultMedia
 import com.example.data.repository.BackupImportResult
 import com.example.data.repository.VaultRepository
 import com.example.ui.viewmodel.VaultViewModel
+import com.example.util.ZipChannelReader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -32,7 +34,11 @@ import org.robolectric.annotation.Config
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -502,6 +508,163 @@ class VaultLogicTest {
             assertTrue(updated2?.hasThumbnail == true)
             assertTrue(repository.getFastThumbnailFile(id1).exists())
             assertTrue(repository.getFastThumbnailFile(id2).exists())
+        }
+    }
+
+    @Test
+    fun testParallelFileChannelRestoreViaParcelFileDescriptor() {
+        runBlocking {
+            val albumId = UUID.randomUUID().toString()
+            database.vaultDao().insertAlbum(Album(id = albumId, name = "ChannelAlbum"))
+
+            val smallId = UUID.randomUUID().toString()
+            val smallBytes = ByteArray(12_345) { (it % 211).toByte() }
+            val smallThumb = ByteArray(1_024) { (it % 89).toByte() }
+            seedMediaItem(smallId, "Kecil", smallBytes, smallThumb, albumId)
+
+            val largeId = UUID.randomUUID().toString()
+            val largeBytes = ByteArray(2_621_440) { ((it * 5) % 256).toByte() }
+            seedMediaItem(largeId, "Besar", largeBytes, null, albumId)
+
+            val backupFile = externalBackupFile("pfd_channel.vault")
+            assertTrue(repository.exportBackup(backupFile, password = "ChannelPass") { _, _ -> })
+
+            repository.resetAllData()
+
+            val noPass = repository.importBackup(
+                pfdProvider = { ParcelFileDescriptor.open(backupFile, ParcelFileDescriptor.MODE_READ_ONLY) },
+                streamProvider = { throw AssertionError("streamProvider should not be called when FileChannel succeeds") },
+                totalBytes = backupFile.length(),
+                password = null
+            ) { _, _ -> }
+            assertTrue(noPass is BackupImportResult.PasswordRequired)
+
+            val wrongPass = repository.importBackup(
+                pfdProvider = { ParcelFileDescriptor.open(backupFile, ParcelFileDescriptor.MODE_READ_ONLY) },
+                streamProvider = { throw AssertionError("streamProvider should not be called when FileChannel succeeds") },
+                totalBytes = backupFile.length(),
+                password = "Wrong"
+            ) { _, _ -> }
+            assertTrue(wrongPass is BackupImportResult.InvalidPassword)
+
+            val ok = repository.importBackup(
+                pfdProvider = { ParcelFileDescriptor.open(backupFile, ParcelFileDescriptor.MODE_READ_ONLY) },
+                streamProvider = { throw AssertionError("streamProvider should not be called when FileChannel succeeds") },
+                totalBytes = backupFile.length(),
+                password = "ChannelPass"
+            ) { _, _ -> }
+            assertTrue(ok is BackupImportResult.Success)
+            assertFalse("restore_temp.zip must not exist", File(context.cacheDir, "restore_temp.zip").exists())
+
+            assertArrayEquals(smallBytes, File(context.filesDir, "vault_media/$smallId").readBytes())
+            assertArrayEquals(smallThumb, File(context.filesDir, "vault_thumbnails/$smallId").readBytes())
+            assertArrayEquals(largeBytes, File(context.filesDir, "vault_media/$largeId").readBytes())
+
+            backupFile.delete()
+        }
+    }
+
+    @Test
+    fun testZipChannelReaderZip64OffsetOver4GB() {
+        val sparseFile = externalBackupFile("zip64_sparse.vault")
+        val entryName = "media/zip64_item"
+        val nameBytes = entryName.toByteArray(Charsets.UTF_8)
+        val payload = "zip64-payload-over-4gb".toByteArray(Charsets.UTF_8)
+        val crc = CRC32().apply { update(payload) }.value.toInt()
+        val dataOffset = 4_295_000_000L // > 4 GiB
+
+        try {
+            RandomAccessFile(sparseFile, "rw").use { raf ->
+                val lfh = ByteBuffer.allocate(30 + nameBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x04034b50)
+                    putShort(45) // version needed 4.5
+                    putShort(0x0800.toShort()) // UTF-8
+                    putShort(0) // STORED
+                    putShort(0)
+                    putShort(0)
+                    putInt(crc)
+                    putInt(payload.size)
+                    putInt(payload.size)
+                    putShort(nameBytes.size.toShort())
+                    putShort(0)
+                    put(nameBytes)
+                }
+                raf.seek(dataOffset)
+                raf.write(lfh.array())
+                raf.write(payload)
+
+                val cdOffset = raf.filePointer
+                val cdSize = 46 + nameBytes.size + 12
+                val cd = ByteBuffer.allocate(cdSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x02014b50)
+                    putShort(45)
+                    putShort(45)
+                    putShort(0x0800.toShort())
+                    putShort(0) // STORED
+                    putShort(0)
+                    putShort(0)
+                    putInt(crc)
+                    putInt(payload.size)
+                    putInt(payload.size)
+                    putShort(nameBytes.size.toShort())
+                    putShort(12) // ZIP64 extra field length
+                    putShort(0)
+                    putShort(0)
+                    putShort(0)
+                    putInt(0)
+                    putInt(-1) // 0xFFFFFFFF sentinel -> read 64-bit offset from extra 0x0001
+                    put(nameBytes)
+                    putShort(0x0001)
+                    putShort(8)
+                    putLong(dataOffset)
+                }
+                raf.write(cd.array())
+
+                val zip64EocdOffset = raf.filePointer
+                val z64Eocd = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x06064b50)
+                    putLong(44L)
+                    putShort(45)
+                    putShort(45)
+                    putInt(0)
+                    putInt(0)
+                    putLong(1L)
+                    putLong(1L)
+                    putLong(cdSize.toLong())
+                    putLong(cdOffset)
+                }
+                raf.write(z64Eocd.array())
+
+                val z64Loc = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x07064b50)
+                    putInt(0)
+                    putLong(zip64EocdOffset)
+                    putInt(1)
+                }
+                raf.write(z64Loc.array())
+
+                val eocd = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x06054b50)
+                    putShort(0)
+                    putShort(0)
+                    putShort(1)
+                    putShort(1)
+                    putInt(-1) // 0xFFFFFFFF
+                    putInt(-1) // 0xFFFFFFFF
+                    putShort(0)
+                }
+                raf.write(eocd.array())
+            }
+
+            RandomAccessFile(sparseFile, "r").use { raf ->
+                val reader = ZipChannelReader.open(raf.channel)
+                val entry = reader.getEntry(entryName)
+                assertNotNull(entry)
+                val actual = reader.openEntryStream(entry!!).use { it.readBytes() }
+                assertArrayEquals(payload, actual)
+            }
+        } finally {
+            sparseFile.delete()
         }
     }
 }

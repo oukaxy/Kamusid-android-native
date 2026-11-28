@@ -10,12 +10,14 @@ import android.graphics.Paint
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.example.data.local.VaultDao
 import com.example.data.model.Album
 import com.example.data.model.Setting
 import com.example.data.model.VaultMedia
 import com.example.util.CryptoUtils
+import com.example.util.ZipChannelReader
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -1163,6 +1165,134 @@ class VaultRepository(
         return baos.toByteArray()
     }
 
+    private suspend fun runParallelZipRestore(
+        manifestText: String,
+        entryNames: Iterable<String>,
+        openEntryStream: (String) -> InputStream?,
+        workerCount: Int,
+        password: String?,
+        onProgress: (Float, String) -> Unit
+    ): BackupImportResult {
+        val parsedManifest = when (val res = parseManifestJson(manifestText, password)) {
+            is ManifestParseResult.Err -> return res.error
+            is ManifestParseResult.Ok -> res.manifest
+        }
+
+        data class RestoreTask(
+            val entryName: String,
+            val targetFile: File,
+            val isEncrypted: Boolean
+        )
+
+        val tasksToExtract = mutableListOf<RestoreTask>()
+        var skippedCount = 0
+
+        for (entryName in entryNames) {
+            if (entryName == "manifest.json") continue
+            when (val resolved = resolveTargetEntry(entryName, parsedManifest.mediaMap)) {
+                EntryTarget.Ignore -> Unit
+                EntryTarget.SkipIdentical -> skippedCount++
+                is EntryTarget.Extract -> tasksToExtract.add(RestoreTask(entryName, resolved.targetFile, parsedManifest.isEncrypted))
+            }
+        }
+
+        val totalTasks = tasksToExtract.size
+        val completedTasks = java.util.concurrent.atomic.AtomicInteger(0)
+        val totalExtractedBytes = java.util.concurrent.atomic.AtomicLong(0L)
+        val lastProgressTime = java.util.concurrent.atomic.AtomicLong(0L)
+        val expectedMediaBytes = parsedManifest.mediaMap.values.sumOf { it.optLong("size", 0L).coerceAtLeast(0L) }
+
+        if (totalTasks > 0) {
+            val channel = Channel<RestoreTask>(capacity = 64)
+
+            coroutineScope {
+                val workers = List(workerCount) {
+                    launch(Dispatchers.IO) {
+                        val buf = ByteArray(streamBufferBytes) // 512 KB buffer per worker
+                        val cipherBuf = if (parsedManifest.isEncrypted) ByteArray(streamBufferBytes + 256) else null
+
+                        for (task in channel) {
+                            ensureActive()
+                            val entryStream = openEntryStream(task.entryName) ?: continue
+                            entryStream.use { stream ->
+                                extractStreamToFile(
+                                    entryStream = stream,
+                                    targetFile = task.targetFile,
+                                    isEncrypted = task.isEncrypted,
+                                    backupSecretKey = parsedManifest.backupSecretKey,
+                                    buf = buf,
+                                    cipherBuf = cipherBuf,
+                                    onBytesRead = { r ->
+                                        val bytesNow = totalExtractedBytes.addAndGet(r.toLong())
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastProgressTime.get() > 150) {
+                                            lastProgressTime.set(now)
+                                            val done = completedTasks.get()
+                                            val mb = bytesNow / (1024f * 1024f)
+                                            val ratio = if (expectedMediaBytes > 0L) {
+                                                (bytesNow.toFloat() / expectedMediaBytes.toFloat()).coerceIn(0f, 1f)
+                                            } else {
+                                                (done.toFloat() / totalTasks.toFloat()).coerceIn(0f, 1f)
+                                            }
+                                            val progress = 0.05f + ratio * 0.85f
+                                            val skipInfo = if (skippedCount > 0) " ($skippedCount dilewati)" else ""
+                                            onProgress(progress, "Mengekstrak paralel $done/$totalTasks berkas (${String.format(java.util.Locale.US, "%.1f", mb)} MB)$skipInfo...")
+                                        }
+                                    }
+                                )
+                            }
+
+                            val done = completedTasks.incrementAndGet()
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressTime.get() > 150 || done == totalTasks) {
+                                lastProgressTime.set(now)
+                                val bytesNow = totalExtractedBytes.get()
+                                val mb = bytesNow / (1024f * 1024f)
+                                val ratio = if (expectedMediaBytes > 0L) {
+                                    (bytesNow.toFloat() / expectedMediaBytes.toFloat()).coerceIn(0f, 1f)
+                                } else {
+                                    (done.toFloat() / totalTasks.toFloat()).coerceIn(0f, 1f)
+                                }
+                                val progress = 0.05f + ratio * 0.85f
+                                val skipInfo = if (skippedCount > 0) " ($skippedCount dilewati)" else ""
+                                onProgress(progress, "Mengekstrak paralel $done/$totalTasks berkas (${String.format(java.util.Locale.US, "%.1f", mb)} MB)$skipInfo...")
+                            }
+                        }
+                    }
+                }
+
+                launch {
+                    for (task in tasksToExtract) {
+                        channel.send(task)
+                    }
+                    channel.close()
+                }
+
+                workers.forEach { it.join() }
+            }
+        } else {
+            onProgress(0.90f, "Semua berkas identik sudah ada di galeri (dilewati instan)...")
+        }
+
+        val restoredMediaList = buildRestoredMediaList(parsedManifest.rawMediaJsonArray)
+
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        onProgress(0.95f, "Menyimpan data album & media...")
+
+        val currentPinHash = vaultDao.getSetting("pin")?.value
+        val currentSalt = vaultDao.getSetting("pin_salt")?.value
+
+        vaultDao.restoreDatabaseTransaction(
+            albums = parsedManifest.albums,
+            mediaList = restoredMediaList,
+            currentPinHash = currentPinHash,
+            currentSalt = currentSalt
+        )
+
+        onProgress(1.0f, "Pemulihan selesai! ($totalTasks dipulihkan, $skippedCount dilewati)")
+        return BackupImportResult.Success
+    }
+
     // Ultra-Fast Parallel Multi-Core Restore Engine for local File (ZipFile) with Smart Deduplication
     suspend fun importBackup(
         backupFile: File,
@@ -1187,106 +1317,24 @@ class VaultRepository(
                 ?: return@withContext BackupImportResult.Error("Format cadangan tidak valid (manifest.json tidak ditemukan)")
 
             val manifestText = zipFile.getInputStream(manifestEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val parsedManifest = when (val res = parseManifestJson(manifestText, password)) {
-                is ManifestParseResult.Err -> return@withContext res.error
-                is ManifestParseResult.Ok -> res.manifest
-            }
-
-            data class RestoreTask(
-                val entryName: String,
-                val targetFile: File,
-                val isEncrypted: Boolean
-            )
-
-            val tasksToExtract = mutableListOf<RestoreTask>()
-            var skippedCount = 0
-
+            val entryNames = mutableListOf<String>()
             val entries = zipFile.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
-                val entryName = entry.name
-                if (entry.isDirectory || entryName == "manifest.json") continue
-
-                when (val resolved = resolveTargetEntry(entryName, parsedManifest.mediaMap)) {
-                    EntryTarget.Ignore -> Unit
-                    EntryTarget.SkipIdentical -> skippedCount++
-                    is EntryTarget.Extract -> tasksToExtract.add(RestoreTask(entryName, resolved.targetFile, parsedManifest.isEncrypted))
+                if (!entry.isDirectory) {
+                    entryNames.add(entry.name)
                 }
             }
 
-            val totalTasks = tasksToExtract.size
-            val completedTasks = java.util.concurrent.atomic.AtomicInteger(0)
-            val totalExtractedBytes = java.util.concurrent.atomic.AtomicLong(0L)
-            val lastProgressTime = java.util.concurrent.atomic.AtomicLong(0L)
-
-            if (totalTasks > 0) {
-                val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-                val channel = Channel<RestoreTask>(capacity = 64)
-
-                coroutineScope {
-                    val workers = List(workerCount) {
-                        launch(Dispatchers.IO) {
-                            val buf = ByteArray(262144) // 256 KB buffer per worker
-                            val cipherBuf = if (parsedManifest.isEncrypted) ByteArray(262144 + 256) else null
-
-                            for (task in channel) {
-                                ensureActive()
-                                val entry = zipFile.getEntry(task.entryName) ?: continue
-                                zipFile.getInputStream(entry).use { entryStream ->
-                                    extractStreamToFile(
-                                        entryStream = entryStream,
-                                        targetFile = task.targetFile,
-                                        isEncrypted = task.isEncrypted,
-                                        backupSecretKey = parsedManifest.backupSecretKey,
-                                        buf = buf,
-                                        cipherBuf = cipherBuf,
-                                        onBytesRead = { r -> totalExtractedBytes.addAndGet(r.toLong()) }
-                                    )
-                                }
-
-                                val done = completedTasks.incrementAndGet()
-                                val now = System.currentTimeMillis()
-                                if (now - lastProgressTime.get() > 150 || done == totalTasks) {
-                                    lastProgressTime.set(now)
-                                    val mb = totalExtractedBytes.get() / (1024f * 1024f)
-                                    val progress = 0.05f + (done.toFloat() / totalTasks * 0.85f).coerceIn(0f, 0.85f)
-                                    val skipInfo = if (skippedCount > 0) " ($skippedCount file identik dilewati)" else ""
-                                    onProgress(progress, "Mengekstrak paralel $done/$totalTasks berkas (${String.format(java.util.Locale.US, "%.1f", mb)} MB)$skipInfo...")
-                                }
-                            }
-                        }
-                    }
-
-                    launch {
-                        for (task in tasksToExtract) {
-                            channel.send(task)
-                        }
-                        channel.close()
-                    }
-
-                    workers.forEach { it.join() }
-                }
-            } else {
-                onProgress(0.90f, "Semua berkas identik sudah ada di galeri (dilewati instan)...")
-            }
-
-            val restoredMediaList = buildRestoredMediaList(parsedManifest.rawMediaJsonArray)
-
-            coroutineContext.ensureActive()
-            onProgress(0.95f, "Menyimpan data album & media...")
-
-            val currentPinHash = vaultDao.getSetting("pin")?.value
-            val currentSalt = vaultDao.getSetting("pin_salt")?.value
-
-            vaultDao.restoreDatabaseTransaction(
-                albums = parsedManifest.albums,
-                mediaList = restoredMediaList,
-                currentPinHash = currentPinHash,
-                currentSalt = currentSalt
+            val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+            return@withContext runParallelZipRestore(
+                manifestText = manifestText,
+                entryNames = entryNames,
+                openEntryStream = { name -> zipFile.getEntry(name)?.let { zipFile.getInputStream(it) } },
+                workerCount = workerCount,
+                password = password,
+                onProgress = onProgress
             )
-
-            onProgress(1.0f, "Pemulihan selesai! ($totalTasks dipulihkan, $skippedCount dilewati)")
-            return@withContext BackupImportResult.Success
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             Log.e("VaultRepository", "Parallel restore failed: ${e.message}", e)
@@ -1298,8 +1346,9 @@ class VaultRepository(
         }
     }
 
-    // 1-Pass Streaming Restore Engine (no temp copy when manifest.json is first, instant password check, bounded parallel workers)
+    // Direct Parallel FileChannel Restore (zero temp copy + multi-core pread) with 1-pass streaming fallback
     suspend fun importBackup(
+        pfdProvider: (() -> ParcelFileDescriptor?)? = null,
         streamProvider: () -> InputStream?,
         totalBytes: Long = -1L,
         password: String? = null,
@@ -1315,6 +1364,55 @@ class VaultRepository(
                     shouldKeepTemp = true
                 }
                 return@withContext result
+            }
+
+            // Fast-path (Opsi 1): Parallel positional FileChannel ZIP reader via ParcelFileDescriptor (0 temp copy, multi-core!)
+            if (pfdProvider != null) {
+                val pfd = try {
+                    pfdProvider()
+                } catch (e: Exception) {
+                    null
+                }
+                if (pfd != null) {
+                    var channelReader: ZipChannelReader? = null
+                    var openStreamError: BackupImportResult? = null
+                    pfd.use { descriptor ->
+                        FileInputStream(descriptor.fileDescriptor).use { fis ->
+                            try {
+                                onProgress(0.02f, "Membaca indeks arsip cadangan...")
+                                channelReader = ZipChannelReader.open(fis.channel)
+                            } catch (e: Exception) {
+                                if (e is kotlinx.coroutines.CancellationException) throw e
+                                Log.w("VaultRepository", "FileChannel ZIP open failed, falling back to stream: ${e.message}")
+                            }
+
+                            val reader = channelReader
+                            if (reader != null) {
+                                val manifestEntry = reader.getEntry("manifest.json")
+                                if (manifestEntry == null) {
+                                    openStreamError = BackupImportResult.Error("Format cadangan tidak valid (manifest.json tidak ditemukan)")
+                                    return@use
+                                }
+
+                                val manifestText = reader.openEntryStream(manifestEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                                val entryNames = reader.orderedEntries.filter { !it.isDirectory }.map { it.name }
+                                val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+                                openStreamError = runParallelZipRestore(
+                                    manifestText = manifestText,
+                                    entryNames = entryNames,
+                                    openEntryStream = { name -> reader.getEntry(name)?.let { reader.openEntryStream(it) } },
+                                    workerCount = workerCount,
+                                    password = password,
+                                    onProgress = onProgress
+                                )
+                            }
+                        }
+                    }
+                    if (openStreamError != null) {
+                        return@withContext openStreamError!!
+                    }
+                }
             }
 
             onProgress(0.01f, "Memeriksa arsip cadangan...")
@@ -1402,7 +1500,8 @@ class VaultRepository(
                                     zis.closeEntry()
                                 }
                                 is EntryTarget.Extract -> {
-                                    val baos = ByteArrayOutputStream()
+                                    val initialCap = entry.size.toInt().coerceIn(65536, smallThresholdInt)
+                                    val baos = ByteArrayOutputStream(initialCap)
                                     var totalEntryRead = 0
                                     var isLargeEntry = false
 
