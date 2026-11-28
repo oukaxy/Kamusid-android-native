@@ -447,7 +447,7 @@ class VaultLogicTest {
         }
         assertEquals(oldest1, covers[album1]?.id)
         assertEquals(oldest2, covers[album2]?.id)
-        assertFalse(covers.containsKey(null))
+        assertEquals(2, covers.size)
     }
 
     @Test
